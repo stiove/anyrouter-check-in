@@ -1,4 +1,5 @@
 import asyncio
+import gzip
 import json
 import re
 import sys
@@ -7,7 +8,7 @@ from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
 
-import httpx
+import httpx2
 import pytest
 from dotenv import dotenv_values
 
@@ -81,7 +82,7 @@ def test_check_in_account_isolates_cookies_and_prefers_runtime_waf():
 		)
 
 	with (
-		patch('checkin.httpx.AsyncClient', FakeAsyncClient),
+		patch('checkin.httpx2.AsyncClient', FakeAsyncClient),
 		patch('checkin.get_user_info', fake_get_user_info),
 		patch('checkin.do_checkin_request', fake_do_checkin_request),
 	):
@@ -139,11 +140,11 @@ def test_build_headers_uses_supported_content_encodings():
 
 
 def test_parse_anyrouter_json_reports_waf_html_response():
-	response = httpx.Response(
+	response = httpx2.Response(
 		200,
 		headers={'Content-Type': 'text/html; charset=utf-8', 'Content-Encoding': 'gzip'},
-		text='<html><script>WAF challenge</script></html>',
-		request=httpx.Request('GET', 'https://anyrouter.top/api/user/self'),
+		content=gzip.compress(b'<html><script>WAF challenge</script></html>'),
+		request=httpx2.Request('GET', 'https://anyrouter.top/api/user/self'),
 	)
 
 	with pytest.raises(RuntimeError, match=r'/api/user/self 返回WAF/网关 HTML .*Content-Type text/html'):
@@ -167,10 +168,10 @@ def test_do_checkin_request_retries_retryable_status_and_honors_retry_after(monk
 
 		async def post(self, url, headers, timeout):
 			self.calls += 1
-			request = httpx.Request('POST', url, headers=headers)
+			request = httpx2.Request('POST', url, headers=headers)
 			if self.calls == 1:
-				return httpx.Response(503, headers={'Retry-After': '4'}, request=request)
-			return httpx.Response(200, json={'success': True}, request=request)
+				return httpx2.Response(503, headers={'Retry-After': '4'}, request=request)
+			return httpx2.Response(200, json={'success': True}, request=request)
 
 	delays: list[float] = []
 

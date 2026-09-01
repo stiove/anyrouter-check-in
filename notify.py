@@ -6,13 +6,13 @@ from email.mime.text import MIMEText
 from html import unescape
 from typing import Callable, Literal
 
-import httpx
+import httpx2
 
 # 通知超时配置
 NOTIFY_TIMEOUT = 30.0
 
 
-def _response_payload(response: httpx.Response) -> dict[str, object] | str | None:
+def _response_payload(response: httpx2.Response) -> dict[str, object] | str | None:
 	"""读取通知接口响应；无法解析时保留纯文本内容。"""
 	try:
 		payload = response.json()
@@ -21,7 +21,7 @@ def _response_payload(response: httpx.Response) -> dict[str, object] | str | Non
 	return payload if isinstance(payload, dict) else None
 
 
-def _require_business_success(response: httpx.Response, provider: str) -> None:
+def _require_business_success(response: httpx2.Response, provider: str) -> None:
 	"""HTTP 成功不代表业务成功，按各渠道业务码确认投递结果。"""
 	response.raise_for_status()
 	payload = _response_payload(response)
@@ -150,7 +150,7 @@ class NotificationKit:
 			raise ValueError('未配置息知 Key')
 
 		data = {'title': title, 'content': content}
-		with httpx.Client(timeout=NOTIFY_TIMEOUT) as client:
+		with httpx2.Client(timeout=NOTIFY_TIMEOUT) as client:
 			response = client.post(f'https://xizhi.qqoq.net/{self.xizhi_key}.send', json=data)
 			_require_business_success(response, 'Xizhi')
 		return 'text'
@@ -161,7 +161,7 @@ class NotificationKit:
 			raise ValueError('未配置 Server酱 Key')
 
 		data = {'title': title, 'desp': content}
-		with httpx.Client(timeout=NOTIFY_TIMEOUT) as client:
+		with httpx2.Client(timeout=NOTIFY_TIMEOUT) as client:
 			response = client.post(f'https://sctapi.ftqq.com/{self.server_push_key}.send', json=data)
 			_require_business_success(response, 'ServerPush')
 		return 'markdown'
@@ -179,7 +179,7 @@ class NotificationKit:
 		else:
 			data = {'msgtype': 'text', 'text': {'content': f'{title}\n{content}'}}
 
-		with httpx.Client(timeout=NOTIFY_TIMEOUT) as client:
+		with httpx2.Client(timeout=NOTIFY_TIMEOUT) as client:
 			response = client.post(self.dingding_webhook, json=data)
 			_require_business_success(response, 'DingTalk')
 		return msg_format
@@ -200,7 +200,7 @@ class NotificationKit:
 		else:
 			data = {'msg_type': 'text', 'content': {'text': f'{title}\n{content}'}}
 
-		with httpx.Client(timeout=NOTIFY_TIMEOUT) as client:
+		with httpx2.Client(timeout=NOTIFY_TIMEOUT) as client:
 			response = client.post(self.feishu_webhook, json=data)
 			_require_business_success(response, 'Feishu')
 		return msg_format
@@ -215,7 +215,7 @@ class NotificationKit:
 		else:
 			data = {'msgtype': 'text', 'text': {'content': f'{title}\n{content}'}}
 
-		with httpx.Client(timeout=NOTIFY_TIMEOUT) as client:
+		with httpx2.Client(timeout=NOTIFY_TIMEOUT) as client:
 			response = client.post(self.weixin_webhook, json=data)
 			_require_business_success(response, 'WeCom')
 		return msg_format
@@ -266,9 +266,9 @@ class NotificationKit:
 			except ValueError as e:
 				# 配置缺失，静默跳过
 				print(f'[{name}]: 跳过 - {e}')
-			except httpx.HTTPStatusError as e:
+			except httpx2.HTTPStatusError as e:
 				print(f'[{name}]: HTTP 错误 - {e.response.status_code}')
-			except httpx.TimeoutException:
+			except httpx2.TimeoutException:
 				print(f'[{name}]: 请求超时')
 			except Exception as e:
 				print(f'[{name}]: 失败 - {str(e)[:50]}')

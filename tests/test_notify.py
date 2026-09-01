@@ -4,7 +4,7 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-import httpx
+import httpx2
 import pytest
 from dotenv import load_dotenv
 
@@ -60,7 +60,7 @@ def test_send_email(mock_smtp_ssl):
 	assert mock_server.send_message.called
 
 
-@patch('httpx.Client')
+@patch('httpx2.Client')
 def test_send_xizhi(mock_client_class):
 	os.environ['XIZHI_KEY'] = 'test_key'
 
@@ -85,7 +85,7 @@ def test_send_xizhi(mock_client_class):
 	}
 
 
-@patch('httpx.Client')
+@patch('httpx2.Client')
 def test_send_serverPush(mock_client_class):
 	os.environ['SERVERPUSHKEY'] = 'test_key'
 
@@ -102,7 +102,7 @@ def test_send_serverPush(mock_client_class):
 	mock_client.post.assert_called_once()
 
 
-@patch('httpx.Client')
+@patch('httpx2.Client')
 def test_send_dingtalk(mock_client_class):
 	os.environ['DINGDING_WEBHOOK'] = 'https://oapi.dingtalk.com/robot/test'
 
@@ -121,7 +121,7 @@ def test_send_dingtalk(mock_client_class):
 	assert args['json']['msgtype'] == 'text'
 
 
-@patch('httpx.Client')
+@patch('httpx2.Client')
 def test_send_feishu(mock_client_class):
 	os.environ['FEISHU_WEBHOOK'] = 'https://open.feishu.cn/open-apis/bot/v2/test'
 
@@ -140,7 +140,7 @@ def test_send_feishu(mock_client_class):
 	assert 'card' in args['json']
 
 
-@patch('httpx.Client')
+@patch('httpx2.Client')
 def test_send_wecom(mock_client_class):
 	os.environ['WEIXIN_WEBHOOK'] = 'https://qyapi.weixin.qq.com/test'
 
@@ -170,7 +170,7 @@ def test_send_wecom(mock_client_class):
 	],
 )
 def test_notification_channels_reject_business_errors(provider, payload):
-	response = httpx.Response(200, json=payload, request=httpx.Request('POST', 'https://notify.test'))
+	response = httpx2.Response(200, json=payload, request=httpx2.Request('POST', 'https://notify.test'))
 
 	with pytest.raises(RuntimeError, match=f'{provider} 业务响应失败'):
 		_require_business_success(response, provider)

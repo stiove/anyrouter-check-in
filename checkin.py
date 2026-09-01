@@ -14,7 +14,7 @@ from html import escape
 from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict, cast
 
-import httpx
+import httpx2
 from dotenv import load_dotenv
 from playwright.async_api import Browser, async_playwright
 from playwright.async_api import Error as PlaywrightError
@@ -559,11 +559,11 @@ async def retry_async(coro_func, max_retries: int = MAX_RETRIES, base_delay: flo
 	for attempt in range(max_retries):
 		try:
 			return await coro_func()
-		except httpx.HTTPError as e:
+		except httpx2.HTTPError as e:
 			last_exception = e
 			if attempt < max_retries - 1:
 				delay = min(base_delay * (2**attempt), MAX_RETRY_DELAY)
-				if isinstance(e, httpx.HTTPStatusError):
+				if isinstance(e, httpx2.HTTPStatusError):
 					retry_after = e.response.headers.get('Retry-After', '').strip()
 					try:
 						delay = min(max(delay, float(retry_after)), MAX_RETRY_DELAY)
@@ -655,7 +655,7 @@ def parse_cookies(cookies_data):
 	return {}
 
 
-def describe_http_response(response: httpx.Response) -> str:
+def describe_http_response(response: httpx2.Response) -> str:
 	"""生成不包含响应正文的 HTTP 诊断摘要。"""
 	content_type = response.headers.get('content-type', '未知')
 	content_encoding = response.headers.get('content-encoding', 'identity')
@@ -669,7 +669,7 @@ def describe_http_response(response: httpx.Response) -> str:
 	)
 
 
-def parse_anyrouter_json(response: httpx.Response, endpoint: str) -> dict[str, Any]:
+def parse_anyrouter_json(response: httpx2.Response, endpoint: str) -> dict[str, Any]:
 	"""解析 AnyRouter JSON，并区分 WAF/网关 HTML 与普通格式错误。"""
 	try:
 		payload = response.json()
@@ -701,7 +701,7 @@ async def precheck_account(account_info: AccountConfig, account_index: int) -> t
 
 	headers = build_headers(api_user)
 	try:
-		async with httpx.AsyncClient(http2=True, timeout=DEFAULT_TIMEOUT, cookies=user_cookies) as client:
+		async with httpx2.AsyncClient(http2=True, timeout=DEFAULT_TIMEOUT, cookies=user_cookies) as client:
 			response = await client.get(f'{ANYROUTER_BASE_URL}/api/user/self', headers=headers, timeout=DEFAULT_TIMEOUT)
 			if response.status_code == 401:
 				print(f'[预检] {account_name}: session 已过期 (HTTP 401)，请更新 cookies')
@@ -833,7 +833,7 @@ async def get_all_waf_cookies(account_count: int) -> list[dict[str, str] | None]
 
 
 async def get_user_info(
-	client: httpx.AsyncClient, headers: dict[str, str], account_name: str
+	client: httpx2.AsyncClient, headers: dict[str, str], account_name: str
 ) -> tuple[BalanceInfo | None, str | None]:
 	"""异步获取用户信息，返回 (余额信息, 格式化字符串)"""
 	try:
@@ -871,7 +871,7 @@ def build_headers(api_user: str) -> dict[str, str]:
 
 
 async def do_checkin_request(
-	client: httpx.AsyncClient, headers: dict[str, str], account_name: str
+	client: httpx2.AsyncClient, headers: dict[str, str], account_name: str
 ) -> tuple[bool, str | None]:
 	"""执行签到请求（带重试）"""
 	checkin_headers = headers.copy()
@@ -967,7 +967,7 @@ async def check_in_account(
 	# 构建请求头
 	headers = build_headers(api_user)
 
-	async with httpx.AsyncClient(http2=True, timeout=DEFAULT_TIMEOUT, cookies=all_cookies) as client:
+	async with httpx2.AsyncClient(http2=True, timeout=DEFAULT_TIMEOUT, cookies=all_cookies) as client:
 		# 获取签到前的余额
 		balance_before, info_before = await get_user_info(client, headers, account_name)
 		if info_before:
@@ -1180,7 +1180,7 @@ async def verify_agentrouter_checkin_log(
 	"""通过系统日志验证本次登录是否真的产生了签到额度。"""
 	now = datetime.now(BEIJING_TZ)
 	day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-	query = httpx.QueryParams(
+	query = httpx2.QueryParams(
 		{
 			'p': 1,
 			'page_size': 100,
