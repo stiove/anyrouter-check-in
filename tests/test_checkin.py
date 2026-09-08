@@ -6,7 +6,7 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx2
 import pytest
@@ -166,7 +166,8 @@ def test_do_checkin_request_retries_retryable_status_and_honors_retry_after(monk
 		def __init__(self):
 			self.calls = 0
 
-		async def post(self, url, headers, timeout):
+		async def request(self, method, url, headers, timeout):
+			assert method == 'POST'
 			self.calls += 1
 			request = httpx2.Request('POST', url, headers=headers)
 			if self.calls == 1:
@@ -186,6 +187,320 @@ def test_do_checkin_request_retries_retryable_status_and_honors_retry_after(monk
 	assert error is None
 	assert client.calls == 2
 	assert delays == [4.0]
+
+
+@pytest.mark.parametrize('method, endpoint', [('GET', '/api/user/self'), ('POST', '/api/user/sign_in')])
+@pytest.mark.parametrize(
+	'status_code, content_type', [(200, 'text/html'), (200, 'application/json'), (403, 'text/html')]
+)
+def test_anyrouter_request_refreshes_waf_without_replacing_account_cookies(
+	monkeypatch, method, endpoint, status_code, content_type
+):
+	fresh_waf = {name: f'fresh-{name}' for name in checkin.WAF_COOKIE_NAMES}
+	refresh = AsyncMock(return_value=[{**fresh_waf, 'session': 'must-not-replace-account'}])
+	sleep = AsyncMock()
+	monkeypatch.setattr(checkin, 'get_all_waf_cookies', refresh)
+	monkeypatch.setattr(checkin.asyncio, 'sleep', sleep)
+	requests = []
+
+	def handle(request):
+		requests.append(request)
+		if len(requests) == 1:
+			return httpx2.Response(
+				status_code, text='<html>WAF challenge</html>', headers={'Content-Type': content_type}
+			)
+		return httpx2.Response(200, json={'success': True})
+
+	async def exercise():
+		cookies = {'session': 'account-session', 'preference': 'keep-me', **{name: 'old' for name in fresh_waf}}
+		async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle), cookies=cookies) as client:
+			for name in fresh_waf:
+				client.cookies.set(name, 'scoped-old', domain='anyrouter.top', path='/')
+			response = await checkin.request_anyrouter(client, method, endpoint, checkin.build_headers('123'), '账号 1')
+			assert response.json()['success'] is True
+			assert client.cookies['session'] == 'account-session'
+			assert client.cookies['preference'] == 'keep-me'
+			for name, value in fresh_waf.items():
+				assert client.cookies[name] == value
+				assert sum(cookie.name == name for cookie in client.cookies.jar) == 1
+
+	run_async(exercise())
+	assert len(requests) == 2
+	assert all(request.method == method and request.url.path == endpoint for request in requests)
+	assert 'session=account-session' in requests[1].headers['cookie']
+	assert 'old' not in requests[1].headers['cookie']
+	refresh.assert_awaited_once_with(1, force_refresh=True)
+	sleep.assert_awaited_once_with(1.0)
+
+
+def test_do_checkin_request_stops_after_persistent_waf_html(monkeypatch):
+	refresh = AsyncMock(return_value=[{name: 'fresh' for name in checkin.WAF_COOKIE_NAMES}])
+	sleep = AsyncMock()
+	monkeypatch.setattr(checkin, 'get_all_waf_cookies', refresh)
+	monkeypatch.setattr(checkin.asyncio, 'sleep', sleep)
+	requests = []
+
+	def handle(request):
+		requests.append(request)
+		return httpx2.Response(200, text='<html>WAF challenge</html>', headers={'Content-Type': 'text/html'})
+
+	async def exercise():
+		async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as client:
+			return await checkin.do_checkin_request(client, checkin.build_headers('123'), '账号 1')
+
+	success, error = run_async(exercise())
+	assert success is False
+	assert error and '/api/user/sign_in 返回WAF/网关 HTML' in error and 'Content-Type text/html' in error
+	assert len(requests) == checkin.MAX_RETRIES
+	assert refresh.await_count == checkin.MAX_RETRIES - 1
+	assert [call.args[0] for call in sleep.await_args_list] == [1.0, 2.0]
+
+
+@pytest.mark.parametrize('refresh_error', [None, RuntimeError('browser unavailable')])
+def test_do_checkin_request_preserves_waf_diagnostic_when_refresh_fails(monkeypatch, refresh_error):
+	refresh = AsyncMock(return_value=[None], side_effect=refresh_error)
+	monkeypatch.setattr(checkin, 'get_all_waf_cookies', refresh)
+	monkeypatch.setattr(checkin.asyncio, 'sleep', AsyncMock())
+	requests = []
+
+	def handle(request):
+		requests.append(request)
+		return httpx2.Response(200, text='<html>WAF challenge</html>', headers={'Content-Type': 'text/html'})
+
+	async def exercise():
+		async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as client:
+			return await checkin.do_checkin_request(client, checkin.build_headers('123'), '账号 1')
+
+	success, error = run_async(exercise())
+	assert success is False
+	assert error and '/api/user/sign_in 返回WAF/网关 HTML' in error and '刷新 WAF cookies 失败' in error
+	assert len(requests) == 1
+	refresh.assert_awaited_once_with(1, force_refresh=True)
+
+
+@pytest.mark.parametrize(
+	'status_code, payload, expected_error',
+	[(401, {'success': False}, 'session 已过期'), (200, {'success': False, 'message': '今日已签到'}, '今日已签到')],
+)
+def test_do_checkin_request_does_not_refresh_waf_for_business_errors(monkeypatch, status_code, payload, expected_error):
+	refresh = AsyncMock()
+	sleep = AsyncMock()
+	monkeypatch.setattr(checkin, 'get_all_waf_cookies', refresh)
+	monkeypatch.setattr(checkin.asyncio, 'sleep', sleep)
+	requests = []
+
+	def handle(request):
+		requests.append(request)
+		return httpx2.Response(status_code, json=payload)
+
+	async def exercise():
+		async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as client:
+			return await checkin.do_checkin_request(client, checkin.build_headers('123'), '账号 1')
+
+	success, error = run_async(exercise())
+	assert success is False
+	assert error and expected_error in error
+	assert len(requests) == 1
+	refresh.assert_not_awaited()
+	sleep.assert_not_awaited()
+
+
+def test_check_in_account_retries_balance_read_without_repeating_sign_in(monkeypatch):
+	client_class = httpx2.AsyncClient
+	methods = []
+	get_count = 0
+
+	def handle(request):
+		nonlocal get_count
+		methods.append(request.method)
+		assert 'session=account-session' in request.headers['cookie']
+		if request.method == 'POST':
+			return httpx2.Response(200, json={'success': True})
+		get_count += 1
+		if get_count == 2:
+			return httpx2.Response(200, text='<html>WAF challenge</html>', headers={'Content-Type': 'text/html'})
+		quota = 10 if get_count == 1 else 35
+		return httpx2.Response(
+			200, json={'success': True, 'data': {'quota': quota * checkin.QUOTA_PER_UNIT, 'used_quota': 0}}
+		)
+
+	monkeypatch.setattr(
+		checkin.httpx2, 'AsyncClient', lambda **kwargs: client_class(transport=httpx2.MockTransport(handle), **kwargs)
+	)
+	monkeypatch.setattr(
+		checkin, 'get_all_waf_cookies', AsyncMock(return_value=[{name: 'fresh' for name in checkin.WAF_COOKIE_NAMES}])
+	)
+	monkeypatch.setattr(checkin.asyncio, 'sleep', AsyncMock())
+	result = run_async(
+		checkin.check_in_account(
+			{'cookies': {'session': 'account-session'}, 'api_user': '123'},
+			0,
+			{name: 'old' for name in checkin.WAF_COOKIE_NAMES},
+		)
+	)
+	assert result['success'] is True
+	assert result['balance_before'] == {'quota': 10, 'used_quota': 0}
+	assert result['balance_after'] == {'quota': 35, 'used_quota': 0}
+	assert methods == ['GET', 'POST', 'GET', 'GET']
+
+
+@pytest.mark.parametrize(
+	'status_code, payload, valid',
+	[
+		(401, {'success': False}, True),
+		(200, {'success': True}, True),
+		(403, {'success': False}, False),
+		(200, [], False),
+		(200, {}, False),
+	],
+)
+def test_validate_waf_cookies_requires_business_json_without_account_credentials(
+	monkeypatch, status_code, payload, valid
+):
+	client_class = httpx2.AsyncClient
+	requests = []
+
+	def handle(request):
+		requests.append(request)
+		return httpx2.Response(status_code, json=payload)
+
+	monkeypatch.setattr(
+		checkin.httpx2, 'AsyncClient', lambda **kwargs: client_class(transport=httpx2.MockTransport(handle), **kwargs)
+	)
+	assert (
+		run_async(
+			checkin.validate_waf_cookies(
+				{**{name: 'waf' for name in checkin.WAF_COOKIE_NAMES}, 'session': 'do-not-send'}
+			)
+		)
+		is valid
+	)
+	assert len(requests) == 1
+	assert requests[0].method == 'GET' and requests[0].url.path == '/api/user/self'
+	assert 'new-api-user' not in requests[0].headers
+	assert 'session' not in requests[0].headers.get('cookie', '')
+
+
+def test_validate_waf_cookies_rejects_html(monkeypatch):
+	client_class = httpx2.AsyncClient
+	transport = httpx2.MockTransport(
+		lambda request: httpx2.Response(200, text='<html>WAF</html>', headers={'Content-Type': 'text/html'})
+	)
+	monkeypatch.setattr(checkin.httpx2, 'AsyncClient', lambda **kwargs: client_class(transport=transport, **kwargs))
+	assert run_async(checkin.validate_waf_cookies({name: 'waf' for name in checkin.WAF_COOKIE_NAMES})) is False
+
+
+def test_get_single_waf_cookies_rejects_complete_but_blocked_cookies(monkeypatch):
+	context = AsyncMock()
+	context.cookies.return_value = [{'name': name, 'value': 'waf'} for name in checkin.WAF_COOKIE_NAMES]
+	context.new_page.return_value.context = context
+	browser = AsyncMock()
+	browser.new_context.return_value = context
+	validate = AsyncMock(return_value=False)
+	monkeypatch.setattr(checkin, 'validate_waf_cookies', validate)
+	assert run_async(checkin.get_single_waf_cookies(browser, '账号 1')) is None
+	validate.assert_awaited_once()
+	context.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize('force_refresh, cache_valid', [(False, True), (False, False), (True, True)])
+def test_get_all_waf_cookies_validates_cache_and_bypasses_it_on_refresh(monkeypatch, force_refresh, cache_valid):
+	cached = {name: 'cached' for name in checkin.WAF_COOKIE_NAMES}
+	fresh = {name: 'fresh' for name in checkin.WAF_COOKIE_NAMES}
+	load_cache = MagicMock(return_value=cached)
+	validate = AsyncMock(return_value=cache_valid)
+	get_single = AsyncMock(return_value=fresh)
+	save_cache = MagicMock()
+	playwright = MagicMock()
+	launch = AsyncMock()
+	playwright.return_value.__aenter__.return_value.chromium.launch = launch
+	monkeypatch.setattr(checkin, 'load_waf_cache', load_cache)
+	monkeypatch.setattr(checkin, 'validate_waf_cookies', validate)
+	monkeypatch.setattr(checkin, 'get_single_waf_cookies', get_single)
+	monkeypatch.setattr(checkin, 'save_waf_cache', save_cache)
+	monkeypatch.setattr(checkin, 'async_playwright', playwright)
+	result = run_async(checkin.get_all_waf_cookies(2, force_refresh=force_refresh))
+	if force_refresh:
+		load_cache.assert_not_called()
+		validate.assert_not_awaited()
+	else:
+		load_cache.assert_called_once()
+		validate.assert_awaited_once_with(cached)
+	if cache_valid and not force_refresh:
+		assert result == [cached, cached]
+		launch.assert_not_awaited()
+		save_cache.assert_not_called()
+	else:
+		assert result == [fresh, fresh]
+		get_single.assert_awaited_once()
+		launch.return_value.close.assert_awaited_once()
+		save_cache.assert_called_once_with(fresh)
+	assert result[0] is not result[1]
+
+
+@pytest.mark.parametrize('status_code', [200, 403])
+def test_precheck_account_allows_waf_html_to_reach_recovery(monkeypatch, status_code):
+	client_class = httpx2.AsyncClient
+	transport = httpx2.MockTransport(
+		lambda request: httpx2.Response(status_code, text='<html>WAF</html>', headers={'Content-Type': 'text/html'})
+	)
+	monkeypatch.setattr(checkin.httpx2, 'AsyncClient', lambda **kwargs: client_class(transport=transport, **kwargs))
+	assert run_async(checkin.precheck_account({'cookies': {'session': 'account-session'}, 'api_user': '123'}, 0)) == (
+		True,
+		None,
+	)
+
+
+def test_get_all_waf_cookies_limits_acquisition_attempts_and_does_not_cache_failures(monkeypatch):
+	get_single = AsyncMock(return_value=None)
+	save_cache = MagicMock()
+	sleep = AsyncMock()
+	playwright = MagicMock()
+	launch = AsyncMock()
+	playwright.return_value.__aenter__.return_value.chromium.launch = launch
+	monkeypatch.setattr(checkin, 'get_single_waf_cookies', get_single)
+	monkeypatch.setattr(checkin, 'save_waf_cache', save_cache)
+	monkeypatch.setattr(checkin, 'async_playwright', playwright)
+	monkeypatch.setattr(checkin.asyncio, 'sleep', sleep)
+	assert run_async(checkin.get_all_waf_cookies(2, force_refresh=True)) == [None, None]
+	assert get_single.await_count == checkin.MAX_RETRIES
+	assert [call.args[0] for call in sleep.await_args_list] == [1.0, 2.0]
+	save_cache.assert_not_called()
+	launch.return_value.close.assert_awaited_once()
+
+
+def test_anyrouter_waf_refresh_is_isolated_between_concurrent_accounts(monkeypatch):
+	monkeypatch.setattr(
+		checkin, 'get_all_waf_cookies', AsyncMock(return_value=[{name: 'fresh' for name in checkin.WAF_COOKIE_NAMES}])
+	)
+	monkeypatch.setattr(checkin.asyncio, 'sleep', AsyncMock())
+	request_counts = defaultdict(int)
+
+	def handle(request):
+		identity = request.headers['new-api-user']
+		request_counts[identity] += 1
+		assert f'session=session-{identity}' in request.headers['cookie']
+		if identity == '1' and request_counts[identity] == 1:
+			return httpx2.Response(200, text='<html>WAF</html>', headers={'Content-Type': 'text/html'})
+		return httpx2.Response(200, json={'success': True})
+
+	async def exercise():
+		transport = httpx2.MockTransport(handle)
+		async with (
+			httpx2.AsyncClient(transport=transport, cookies={'session': 'session-1', 'acw_tc': 'old-1'}) as first,
+			httpx2.AsyncClient(transport=transport, cookies={'session': 'session-2', 'acw_tc': 'old-2'}) as second,
+		):
+			await asyncio.gather(
+				checkin.request_anyrouter(first, 'GET', '/api/user/self', checkin.build_headers('1'), '账号 1'),
+				checkin.request_anyrouter(second, 'GET', '/api/user/self', checkin.build_headers('2'), '账号 2'),
+			)
+			assert first.cookies['acw_tc'] == 'fresh'
+			assert second.cookies['acw_tc'] == 'old-2'
+			assert first.cookies['session'] == 'session-1'
+			assert second.cookies['session'] == 'session-2'
+
+	run_async(exercise())
+	assert dict(request_counts) == {'1': 2, '2': 1}
 
 
 def test_verify_agentrouter_checkin_log_requires_new_log_after_login():

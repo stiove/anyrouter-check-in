@@ -49,6 +49,10 @@ DEFAULT_USER_AGENT = (
 
 
 # ============ 类型定义 ============
+class AnyRouterWafError(RuntimeError):
+	"""AnyRouter API 返回需要刷新 WAF cookies 的 HTML。"""
+
+
 class AccountConfig(TypedDict):
 	cookies: str | dict[str, str]
 	api_user: str
@@ -261,7 +265,9 @@ def load_waf_cache() -> dict[str, str] | None:
 		# 检查缓存是否过期
 		if datetime.now(BEIJING_TZ) - cached_time < WAF_CACHE_TTL:
 			# 验证缓存是否包含所有必需的 cookies
-			if all(name in cookies for name in WAF_COOKIE_NAMES):
+			if isinstance(cookies, dict) and all(
+				isinstance(cookies.get(name), str) and cookies[name] for name in WAF_COOKIE_NAMES
+			):
 				print(f'[缓存] 使用缓存的 WAF cookies (过期时间: {cached_time.strftime("%Y-%m-%d %H:%M:%S")})')
 				return cookies
 			else:
@@ -553,29 +559,6 @@ def mask_sensitive(value: str, visible_chars: int = 4) -> str:
 	return value[:visible_chars] + '*' * (len(value) - visible_chars * 2) + value[-visible_chars:]
 
 
-async def retry_async(coro_func, max_retries: int = MAX_RETRIES, base_delay: float = RETRY_BASE_DELAY):
-	"""异步重试装饰器，支持指数退避"""
-	last_exception = None
-	for attempt in range(max_retries):
-		try:
-			return await coro_func()
-		except httpx2.HTTPError as e:
-			last_exception = e
-			if attempt < max_retries - 1:
-				delay = min(base_delay * (2**attempt), MAX_RETRY_DELAY)
-				if isinstance(e, httpx2.HTTPStatusError):
-					retry_after = e.response.headers.get('Retry-After', '').strip()
-					try:
-						delay = min(max(delay, float(retry_after)), MAX_RETRY_DELAY)
-					except ValueError:
-						pass
-				print(f'[重试] 第 {attempt + 1} 次失败，{delay}秒后重试...')
-				await asyncio.sleep(delay)
-	if last_exception is not None:
-		raise last_exception
-	raise RuntimeError('retry_async 执行结束但未捕获到可抛出的异常')
-
-
 def load_account_config(env_name: str, provider: str, required_fields: tuple[str, ...]) -> list[dict] | None:
 	"""加载并验证一个平台的 JSON 多账号配置；未配置时返回空列表。"""
 	accounts_str = os.getenv(env_name, '').strip()
@@ -669,19 +652,20 @@ def describe_http_response(response: httpx2.Response) -> str:
 	)
 
 
+def is_html_response(response: httpx2.Response) -> bool:
+	content_type = response.headers.get('content-type', '').lower()
+	body_prefix = response.text.lstrip()[:120].lower()
+	return 'html' in content_type or body_prefix.startswith(('<!doctype html', '<html'))
+
+
 def parse_anyrouter_json(response: httpx2.Response, endpoint: str) -> dict[str, Any]:
 	"""解析 AnyRouter JSON，并区分 WAF/网关 HTML 与普通格式错误。"""
 	try:
 		payload = response.json()
 	except json.JSONDecodeError as e:
-		content_type = response.headers.get('content-type', '').lower()
-		body_prefix = response.text.lstrip()[:120].lower()
-		response_kind = (
-			'WAF/网关 HTML'
-			if 'html' in content_type or body_prefix.startswith(('<!doctype html', '<html'))
-			else '非 JSON'
-		)
-		raise RuntimeError(f'{endpoint} 返回{response_kind} ({describe_http_response(response)})') from e
+		if is_html_response(response):
+			raise AnyRouterWafError(f'{endpoint} 返回WAF/网关 HTML ({describe_http_response(response)})') from e
+		raise RuntimeError(f'{endpoint} 返回非 JSON ({describe_http_response(response)})') from e
 	if not isinstance(payload, dict):
 		raise RuntimeError(f'{endpoint} 返回的 JSON 不是对象 ({describe_http_response(response)})')
 	return payload
@@ -703,6 +687,8 @@ async def precheck_account(account_info: AccountConfig, account_index: int) -> t
 	try:
 		async with httpx2.AsyncClient(http2=True, timeout=DEFAULT_TIMEOUT, cookies=user_cookies) as client:
 			response = await client.get(f'{ANYROUTER_BASE_URL}/api/user/self', headers=headers, timeout=DEFAULT_TIMEOUT)
+			if response.status_code in {200, 403} and is_html_response(response):
+				parse_anyrouter_json(response, '/api/user/self')
 			if response.status_code == 401:
 				print(f'[预检] {account_name}: session 已过期 (HTTP 401)，请更新 cookies')
 				return False, 'session 已过期 (HTTP 401)，请更新 cookies'
@@ -720,6 +706,26 @@ async def precheck_account(account_info: AccountConfig, account_index: int) -> t
 		print(f'[预检] {account_name}: 预检请求失败 - {str(e)[:50]}')
 		# 预检失败不阻断，仍尝试后续流程
 		return True, None
+
+
+async def validate_waf_cookies(cookies: dict[str, str]) -> bool:
+	"""只读验证 HTTP 客户端能否到达业务 API，不携带或验证账号凭证。"""
+	if not all(isinstance(cookies.get(name), str) and cookies[name] for name in WAF_COOKIE_NAMES):
+		return False
+	waf_cookies = {name: cookies[name] for name in WAF_COOKIE_NAMES}
+	headers = build_headers('')
+	headers.pop('new-api-user')
+	try:
+		async with httpx2.AsyncClient(http2=True, timeout=DEFAULT_TIMEOUT, cookies=waf_cookies) as client:
+			response = await client.get(f'{ANYROUTER_BASE_URL}/api/user/self', headers=headers, timeout=DEFAULT_TIMEOUT)
+		payload = parse_anyrouter_json(response, '/api/user/self')
+		if response.status_code in {200, 401} and isinstance(payload.get('success'), bool):
+			print(f'[WAF] API 验证通过：HTTP {response.status_code} JSON（未验证账号凭证）')
+			return True
+		print(f'[WAF] API 验证未通过：{describe_http_response(response)}')
+	except (httpx2.HTTPError, RuntimeError) as e:
+		print(f'[WAF] API 验证未通过：{e}')
+	return False
 
 
 async def get_single_waf_cookies(browser: Browser, account_name: str) -> dict[str, str] | None:
@@ -742,7 +748,7 @@ async def get_single_waf_cookies(browser: Browser, account_name: str) -> dict[st
 		except Exception:
 			await page.wait_for_timeout(3000)
 
-		cookies = await page.context.cookies()
+		cookies = await page.context.cookies(ANYROUTER_BASE_URL)
 
 		waf_cookies = {}
 		for cookie in cookies:
@@ -759,7 +765,11 @@ async def get_single_waf_cookies(browser: Browser, account_name: str) -> dict[st
 			print(f'[失败] {account_name}: 缺少 WAF cookies: {missing_cookies}')
 			return None
 
-		print(f'[成功] {account_name}: 成功获取所有 WAF cookies')
+		if not await validate_waf_cookies(waf_cookies):
+			print(f'[WAF] {account_name}: cookies 已齐全，但 API 尚未放行，将重新获取')
+			return None
+
+		print(f'[成功] {account_name}: 成功获取并验证 WAF cookies')
 		elapsed = time.monotonic() - start_time
 		print(f'[耗时] {account_name}: WAF cookies 获取耗时 {elapsed:.1f}s')
 		return waf_cookies
@@ -771,18 +781,21 @@ async def get_single_waf_cookies(browser: Browser, account_name: str) -> dict[st
 		await context.close()
 
 
-async def get_all_waf_cookies(account_count: int) -> list[dict[str, str] | None]:
+async def get_all_waf_cookies(account_count: int, *, force_refresh: bool = False) -> list[dict[str, str] | None]:
 	"""批量获取所有账号的 WAF cookies，支持缓存机制"""
 	waf_cookies_list: list[dict[str, str] | None] = []
 
 	# 步骤1: 尝试从缓存加载
-	cached_cookies = load_waf_cache()
-	if cached_cookies:
+	cached_cookies = None if force_refresh else load_waf_cache()
+	if cached_cookies and await validate_waf_cookies(cached_cookies):
 		# 缓存命中，所有账号共用同一份 WAF cookies
 		print('[系统] 使用缓存的 WAF cookies，无需启动浏览器')
 		for _ in range(account_count):
 			waf_cookies_list.append(cached_cookies.copy())
 		return waf_cookies_list
+
+	if force_refresh or cached_cookies:
+		print('[WAF] 绕过失效缓存，重新获取并验证 WAF cookies')
 
 	# 步骤2: 缓存未命中，启动浏览器获取
 	print(f'[系统] 启动浏览器为 {account_count} 个账号获取 WAF cookies...')
@@ -832,12 +845,61 @@ async def get_all_waf_cookies(account_count: int) -> list[dict[str, str] | None]
 	return waf_cookies_list
 
 
+async def request_anyrouter(
+	client: httpx2.AsyncClient,
+	method: Literal['GET', 'POST'],
+	endpoint: str,
+	headers: dict[str, str],
+	account_name: str,
+) -> httpx2.Response:
+	"""统一重试 AnyRouter 请求；遇到 HTML 时只刷新 WAF cookies，不重跑账号。"""
+	for attempt in range(MAX_RETRIES):
+		try:
+			response = await client.request(
+				method, f'{ANYROUTER_BASE_URL}{endpoint}', headers=headers, timeout=DEFAULT_TIMEOUT
+			)
+			if response.status_code == 429 or response.status_code >= 500:
+				response.raise_for_status()
+			if response.status_code in {200, 403} and is_html_response(response):
+				parse_anyrouter_json(response, endpoint)
+			return response
+		except (httpx2.HTTPError, AnyRouterWafError) as e:
+			if attempt == MAX_RETRIES - 1:
+				raise
+			delay = min(RETRY_BASE_DELAY * (2**attempt), MAX_RETRY_DELAY)
+			if isinstance(e, httpx2.HTTPStatusError):
+				retry_after = e.response.headers.get('Retry-After', '').strip()
+				try:
+					delay = min(max(delay, float(retry_after)), MAX_RETRY_DELAY)
+				except ValueError:
+					pass
+			reason = str(e) if isinstance(e, AnyRouterWafError) else type(e).__name__
+			print(f'[重试] {account_name}: {endpoint} 第 {attempt + 1}/{MAX_RETRIES} 次失败，{delay}秒后重试；{reason}')
+			await asyncio.sleep(delay)
+			if isinstance(e, AnyRouterWafError):
+				try:
+					refreshed = await get_all_waf_cookies(1, force_refresh=True)
+				except Exception as refresh_error:
+					raise AnyRouterWafError(
+						f'{e}；刷新 WAF cookies 失败: {type(refresh_error).__name__}'
+					) from refresh_error
+				fresh_waf = refreshed[0] if refreshed else None
+				if not fresh_waf or not all(fresh_waf.get(name) for name in WAF_COOKIE_NAMES):
+					raise AnyRouterWafError(f'{e}；刷新 WAF cookies 失败') from e
+				# 清除所有 domain/path 下的旧 WAF 值，避免同名 Cookie 重复；账号 session 保持不变。
+				for cookie in list(client.cookies.jar):
+					if cookie.name in WAF_COOKIE_NAMES:
+						client.cookies.delete(cookie.name, domain=cookie.domain, path=cookie.path)
+				client.cookies.update({name: fresh_waf[name] for name in WAF_COOKIE_NAMES})
+	raise RuntimeError('AnyRouter 请求重试未执行')
+
+
 async def get_user_info(
 	client: httpx2.AsyncClient, headers: dict[str, str], account_name: str
 ) -> tuple[BalanceInfo | None, str | None]:
 	"""异步获取用户信息，返回 (余额信息, 格式化字符串)"""
 	try:
-		response = await client.get(f'{ANYROUTER_BASE_URL}/api/user/self', headers=headers, timeout=DEFAULT_TIMEOUT)
+		response = await request_anyrouter(client, 'GET', '/api/user/self', headers, account_name)
 
 		if response.status_code == 200:
 			data = parse_anyrouter_json(response, '/api/user/self')
@@ -877,16 +939,8 @@ async def do_checkin_request(
 	checkin_headers = headers.copy()
 	checkin_headers.update({'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'})
 
-	async def _request():
-		response = await client.post(
-			f'{ANYROUTER_BASE_URL}/api/user/sign_in', headers=checkin_headers, timeout=DEFAULT_TIMEOUT
-		)
-		if response.status_code == 429 or response.status_code >= 500:
-			response.raise_for_status()
-		return response
-
 	try:
-		response = await retry_async(_request)
+		response = await request_anyrouter(client, 'POST', '/api/user/sign_in', checkin_headers, account_name)
 		print(f'[响应] {account_name}: HTTP 状态码 {response.status_code}')
 
 		if response.status_code == 200:
@@ -906,6 +960,8 @@ async def do_checkin_request(
 			if response.status_code == 401:
 				return False, 'session 已过期 (HTTP 401)，请更新 cookies'
 			return False, f'HTTP {response.status_code}'
+	except AnyRouterWafError as e:
+		return False, str(e)
 	except Exception as e:
 		return False, str(e)[:100]
 
