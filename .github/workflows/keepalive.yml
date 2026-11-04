@@ -3,7 +3,7 @@ name: Keep scheduled workflows active
 on:
   schedule:
     # Keep the repository active well before GitHub's 60-day scheduled workflow cutoff.
-    - cron: '17 3 15 * *'
+    - cron: '37 3 15 * *'  # 每月15日北京时间11:37
   workflow_dispatch:
 
 permissions:
@@ -11,7 +11,8 @@ permissions:
 
 jobs:
   keepalive:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     environment: production
     env:
       EMAIL_USER: ${{ secrets.EMAIL_USER }}

@@ -12,7 +12,7 @@
 - ✅ 两个平台均支持单个或多个账号
 - ✅ **WAF Cookies 缓存机制**（2 小时有效期，减少浏览器启动开销）
 - ✅ 多种机器人通知（可选）
-- ✅ GitHub Actions 使用临时 WARP 出口规避 AgentRouter 对机房 IP 的 WAF 拦截
+- ✅ GitHub Actions 使用临时 WARP 本地代理，签到流量与 Runner 控制连接分离
 - ✅ 智能重试机制（3 次，指数退避）
 - ✅ 紫蓝玻璃态工作台风格 HTML 邮件通知，展示平台、账号与统计结果
 - ✅ 单一 `NOTIFY_ONCE` 开关控制通知去重，默认每轮推送，开启后成功结果每天只推送一次
@@ -21,7 +21,7 @@
 ## 技术栈
 
 - **Python 3.11+**
-- **httpx**: HTTP/2 异步客户端
+- **httpx2**: HTTP/2 异步客户端
 - **playwright**: 浏览器自动化（WAF 绕过）
 - **asyncio**: 异步并发执行
 - **ruff**: 代码格式化和 linter
@@ -172,8 +172,10 @@ AgentRouter（`https://agentrouter.org/`）直接配置登录邮箱和密码，�
 
 ## 执行时间
 
-- 脚本每 6 小时执行一次（UTC 0:00, 6:00, 12:00, 18:00 → 北京时间 08:00, 14:00, 20:00, 02:00）
+- 脚本每 6 小时执行一次（UTC 00:23、06:23、12:23、18:23 → 北京时间 08:23、14:23、20:23、02:23）
+- 保活工作流每月 15 日北京时间 11:37 执行
 - 你也可以随时手动触发签到
+- GitHub 定时调度可能延迟或丢弃。手动运行成功只说明执行链路可用，自动运行是否恢复应以新的 `schedule` 记录为准。
 
 ## 注意事项
 
@@ -258,6 +260,15 @@ AgentRouter（`https://agentrouter.org/`）直接配置登录邮箱和密码，�
 | HTTP 200 但返回 WAF/网关 HTML | WAF Cookie 未生效或网关仍在拦截 | 查看日志中的 Content-Type、Content-Encoding 与 URL 诊断，刷新 cookies 后重试 |
 | 今日已签到           | 24 小时内已签到过   | 无需处理，等待下次执行 |
 | 未找到签到到账日志   | AgentRouter 登录成功但系统日志没有实际到账记录 | 以系统日志为准，避免误报成功 |
+| WARP 代理未就绪 | 本地代理未启动或 WARP 隧道不可用 | 查看代理初始化步骤及失败网络诊断；该轮不会继续签到 |
+
+### GitHub Actions 网络与调度
+
+签到任务固定使用 Ubuntu 24.04，通过 Cloudflare 官方软件源安装固定版本的 WARP 客户端，并以 MASQUE 本地代理模式运行。`CHECKIN_PROXY=http://127.0.0.1:40000` 只供签到 HTTP 客户端和两个平台的 Playwright 浏览器使用；GitHub Runner、依赖下载及通知仍使用原有网络出口。初始化会同时检查 WARP 代理和 GitHub 直连，代理不可用时明确失败，不自动改用直连签到。
+
+整个签到任务限制为 20 分钟，代理初始化和签到步骤各限制为 8 分钟。同一分支的签到任务串行执行，避免手动与定时任务同时处理账号。失败时打印代理状态和 GitHub 连通性诊断。
+
+自动运行没有记录时，先检查默认分支上的工作流是否启用，再查询事件为 `schedule` 的记录。修改 cron 并推送后仍需观察后续定时运行；持续没有记录时，应携带工作流地址、提交 SHA 和最后一次定时运行时间向 GitHub Support 排查调度状态。每月保活同样依赖 GitHub 调度，不能在调度停止后自行恢复。
 
 ## 本地开发环境设置
 
@@ -296,6 +307,10 @@ AGENTROUTER_ACCOUNTS=[{"email":"user@example.com","password":"your_password"}]
 
 # 通知去重：false（默认）每轮完整推送；true 时成功结果每天只推送一次
 NOTIFY_ONCE=false
+
+# 可选：签到专用 HTTP(S) 代理，不支持账号密码、路径或查询参数
+# GitHub Actions 自动配置；本地留空时沿用本地网络配置
+CHECKIN_PROXY=
 
 # 通知配置（可选）
 EMAIL_USER=your_email@example.com

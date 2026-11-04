@@ -53,6 +53,29 @@ class AnyRouterWafError(RuntimeError):
 	"""AnyRouter API 返回需要刷新 WAF cookies 的 HTML。"""
 
 
+def get_checkin_proxy() -> str | None:
+	"""读取签到专用代理，不改变通知和其他进程的网络出口。"""
+	proxy = os.getenv('CHECKIN_PROXY', '').strip()
+	if not proxy:
+		return None
+	try:
+		url = httpx2.URL(proxy)
+		valid = (
+			url.scheme in {'http', 'https'}
+			and bool(url.host)
+			and not url.username
+			and not url.password
+			and url.path in {'', '/'}
+			and not url.query
+			and not url.fragment
+		)
+	except httpx2.InvalidURL:
+		valid = False
+	if not valid:
+		raise ValueError('CHECKIN_PROXY 必须是不含账号密码、路径或查询参数的 HTTP(S) 代理地址')
+	return proxy
+
+
 class AccountConfig(TypedDict):
 	cookies: str | dict[str, str]
 	api_user: str
@@ -685,7 +708,9 @@ async def precheck_account(account_info: AccountConfig, account_index: int) -> t
 
 	headers = build_headers(api_user)
 	try:
-		async with httpx2.AsyncClient(http2=True, timeout=DEFAULT_TIMEOUT, cookies=user_cookies) as client:
+		async with httpx2.AsyncClient(
+			http2=True, timeout=DEFAULT_TIMEOUT, cookies=user_cookies, proxy=get_checkin_proxy()
+		) as client:
 			response = await client.get(f'{ANYROUTER_BASE_URL}/api/user/self', headers=headers, timeout=DEFAULT_TIMEOUT)
 			if response.status_code in {200, 403} and is_html_response(response):
 				parse_anyrouter_json(response, '/api/user/self')
@@ -716,7 +741,9 @@ async def validate_waf_cookies(cookies: dict[str, str]) -> bool:
 	headers = build_headers('')
 	headers.pop('new-api-user')
 	try:
-		async with httpx2.AsyncClient(http2=True, timeout=DEFAULT_TIMEOUT, cookies=waf_cookies) as client:
+		async with httpx2.AsyncClient(
+			http2=True, timeout=DEFAULT_TIMEOUT, cookies=waf_cookies, proxy=get_checkin_proxy()
+		) as client:
 			response = await client.get(f'{ANYROUTER_BASE_URL}/api/user/self', headers=headers, timeout=DEFAULT_TIMEOUT)
 		payload = parse_anyrouter_json(response, '/api/user/self')
 		if response.status_code in {200, 401} and isinstance(payload.get('success'), bool):
@@ -802,8 +829,10 @@ async def get_all_waf_cookies(account_count: int, *, force_refresh: bool = False
 	waf_start_time = time.monotonic()
 
 	async with async_playwright() as p:
+		proxy = get_checkin_proxy()
 		browser = await p.chromium.launch(
 			headless=True,
+			proxy={'server': proxy} if proxy else None,
 			args=[
 				'--disable-blink-features=AutomationControlled',
 				'--disable-dev-shm-usage',
@@ -1023,7 +1052,9 @@ async def check_in_account(
 	# 构建请求头
 	headers = build_headers(api_user)
 
-	async with httpx2.AsyncClient(http2=True, timeout=DEFAULT_TIMEOUT, cookies=all_cookies) as client:
+	async with httpx2.AsyncClient(
+		http2=True, timeout=DEFAULT_TIMEOUT, cookies=all_cookies, proxy=get_checkin_proxy()
+	) as client:
 		# 获取签到前的余额
 		balance_before, info_before = await get_user_info(client, headers, account_name)
 		if info_before:
@@ -1495,8 +1526,10 @@ async def run_agentrouter_checkins(accounts: list[AgentRouterAccountConfig]) -> 
 	print(f'[系统] AgentRouter: 发现 {len(accounts)} 个账号')
 	try:
 		async with async_playwright() as playwright:
+			proxy = get_checkin_proxy()
 			browser = await playwright.chromium.launch(
 				headless=True,
+				proxy={'server': proxy} if proxy else None,
 				args=['--disable-blink-features=AutomationControlled', '--disable-dev-shm-usage', '--no-sandbox'],
 			)
 			try:
@@ -1539,6 +1572,8 @@ async def main():
 	load_dotenv()
 	print('[系统] Router 多平台自动签到脚本启动')
 	print(f'[时间] 执行时间: {get_beijing_time()} (北京时间)')
+	if get_checkin_proxy():
+		print('[网络] HTTP 请求和浏览器使用签到专用代理')
 
 	anyrouter_accounts = load_accounts()
 	agentrouter_accounts = load_agentrouter_accounts()

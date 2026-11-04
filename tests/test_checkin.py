@@ -27,6 +27,120 @@ def run_async(coro):
 	return asyncio.run(coro)
 
 
+@pytest.fixture(autouse=True)
+def isolate_checkin_proxy(monkeypatch):
+	monkeypatch.delenv('CHECKIN_PROXY', raising=False)
+
+
+@pytest.mark.parametrize('proxy', ['', '   ', 'http://127.0.0.1:40000', ' https://proxy.example.com:8443 '])
+def test_checkin_proxy_accepts_empty_or_http_address(monkeypatch, proxy):
+	monkeypatch.setenv('CHECKIN_PROXY', proxy)
+	assert checkin.get_checkin_proxy() == (proxy.strip() or None)
+
+
+@pytest.mark.parametrize(
+	'proxy',
+	[
+		'socks5://127.0.0.1:40000',
+		'http://',
+		'http://127.0.0.1:invalid',
+		'http://user:private-password@127.0.0.1:40000',
+		'http://127.0.0.1:40000/path',
+		'http://127.0.0.1:40000?password=private-password',
+		'http://127.0.0.1:40000#fragment',
+	],
+)
+def test_checkin_proxy_rejects_invalid_configuration_without_exposing_value(monkeypatch, proxy):
+	monkeypatch.setenv('CHECKIN_PROXY', proxy)
+	with pytest.raises(ValueError, match='CHECKIN_PROXY') as error:
+		checkin.get_checkin_proxy()
+	assert proxy not in str(error.value)
+	assert 'private-password' not in str(error.value)
+
+
+@pytest.mark.parametrize('proxy_status', [200, 502])
+def test_anyrouter_requests_use_the_proxy_without_bypassing_failures(monkeypatch, proxy_status):
+	"""用本地 HTTP 代理承接不可解析的目标域名，验证真实请求路径和 Cookie 隔离。"""
+	requests: list[tuple[str, str, str]] = []
+	account = {'cookies': {'session': 'account-session'}, 'api_user': '123'}
+	waf_cookies = {name: 'waf-cookie' for name in checkin.WAF_COOKIE_NAMES}
+	monkeypatch.setattr(checkin, 'ANYROUTER_BASE_URL', 'http://router.invalid')
+
+	async def handle_proxy(reader, writer):
+		try:
+			head = (await reader.readuntil(b'\r\n\r\n')).decode('ascii')
+			request_line, *header_lines = head.split('\r\n')
+			method, target, _ = request_line.split(' ', 2)
+			headers = dict(line.lower().split(': ', 1) for line in header_lines if ': ' in line)
+			requests.append((method, target, headers.get('cookie', '')))
+			body = json.dumps(
+				{'success': proxy_status == 200, 'data': {'quota': len(requests) * 500000, 'used_quota': 0}}
+			).encode('utf-8')
+			writer.write(
+				f'HTTP/1.1 {proxy_status} Proxy response\r\nContent-Type: application/json\r\n'
+				f'Content-Length: {len(body)}\r\nConnection: close\r\n\r\n'.encode('ascii')
+				+ body
+			)
+			await writer.drain()
+		finally:
+			writer.close()
+			await writer.wait_closed()
+
+	async def exercise_requests():
+		server = await asyncio.start_server(handle_proxy, '127.0.0.1', 0)
+		async with server:
+			port = server.sockets[0].getsockname()[1]
+			monkeypatch.setenv('CHECKIN_PROXY', f'http://127.0.0.1:{port}')
+			precheck = await checkin.precheck_account(account, 0)
+			if proxy_status != 200:
+				assert precheck == (False, 'HTTP 502')
+				return
+			assert precheck == (True, None)
+			assert await checkin.validate_waf_cookies(waf_cookies) is True
+			result = await checkin.check_in_account(account, 0, waf_cookies)
+			assert result['success'] is True
+
+	run_async(exercise_requests())
+	assert requests
+	assert all(target.startswith('http://router.invalid/api/user/') for _, target, _ in requests)
+	if proxy_status == 200:
+		assert len(requests) == 5
+		assert 'session=account-session' in requests[0][2]
+		assert 'session=' not in requests[1][2]
+		assert requests[3][:2] == ('POST', 'http://router.invalid/api/user/sign_in')
+		assert all('session=account-session' in cookie for _, _, cookie in requests[2:])
+	else:
+		assert len(requests) == 1
+
+
+@pytest.mark.parametrize('proxy', ['', 'http://127.0.0.1:40000'])
+def test_both_platform_browsers_use_the_checkin_proxy(monkeypatch, proxy):
+	monkeypatch.setenv('CHECKIN_PROXY', proxy)
+	playwright = MagicMock()
+	launch = AsyncMock()
+	playwright.return_value.__aenter__.return_value.chromium.launch = launch
+	monkeypatch.setattr(checkin, 'async_playwright', playwright)
+	monkeypatch.setattr(checkin, 'load_waf_cache', MagicMock(return_value=None))
+	monkeypatch.setattr(checkin, 'save_waf_cache', MagicMock())
+	monkeypatch.setattr(
+		checkin, 'get_single_waf_cookies', AsyncMock(return_value={name: 'waf' for name in checkin.WAF_COOKIE_NAMES})
+	)
+	monkeypatch.setattr(
+		checkin,
+		'check_in_agentrouter_account',
+		AsyncMock(
+			return_value=checkin.make_result(
+				success=True, account_index=0, provider='AgentRouter', account_name='测试账号'
+			)
+		),
+	)
+	run_async(checkin.get_all_waf_cookies(1))
+	run_async(checkin.run_agentrouter_checkins([{'email': 'user@example.com', 'password': 'password'}]))
+	assert launch.await_count == 2
+	assert [call.kwargs['proxy'] for call in launch.await_args_list] == [{'server': proxy} if proxy else None] * 2
+	assert launch.return_value.close.await_count == 2
+
+
 class FakeAsyncClient:
 	instances: list['FakeAsyncClient'] = []
 

@@ -1,18 +1,25 @@
 name: Router 自动签到
 on:
   schedule:
-    - cron: '0 */6 * * *'  # 每6小时执行一次 (UTC 0,6,12,18 -> 北京时间 8,14,20,2)
+    - cron: '23 */6 * * *'  # 每6小时执行一次，北京时间 02:23、08:23、14:23、20:23
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: router-checkin-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   checkin:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     environment: production
     env:
       PYTHONIOENCODING: utf-8
+      CHECKIN_PROXY: http://127.0.0.1:40000
+      WARP_VERSION: '2026.8.2115.0'
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -72,13 +79,52 @@ jobs:
         restore-keys: |
           notify-state-${{ steps.notify-state.outputs.date }}-
 
-    - name: 启用 Cloudflare WARP 出口
-      uses: fscarmen/warp-on-actions@37ce1997e075435a827991dabcce1d080c1fe512
-      with:
-        stack: ipv4
-        mode: wireguard
+    - name: 启用 Cloudflare WARP 本地代理
+      timeout-minutes: 8
+      run: |
+        set -euo pipefail
+        curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 \
+          https://pkg.cloudflareclient.com/pubkey.gpg \
+          | sudo gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
+        echo "deb [arch=amd64 signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ noble main" \
+          | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
+        sudo apt-get update -o Acquire::Retries=3
+        sudo apt-get install --yes --no-install-recommends "cloudflare-warp=${WARP_VERSION}"
+        sudo systemctl start warp-svc
+
+        for attempt in $(seq 1 15); do
+          if sudo warp-cli --accept-tos status >/dev/null 2>&1; then
+            break
+          fi
+          sleep 2
+        done
+        sudo warp-cli --accept-tos registration new
+        sudo warp-cli --accept-tos mode proxy
+        sudo warp-cli --accept-tos proxy port 40000
+        sudo warp-cli --accept-tos tunnel protocol set MASQUE
+        sudo warp-cli --accept-tos connect
+
+        ready=false
+        for attempt in $(seq 1 12); do
+          if trace=$(curl -fsS --proxy "$CHECKIN_PROXY" --noproxy '' \
+            --connect-timeout 5 --max-time 10 https://www.cloudflare.com/cdn-cgi/trace) \
+            && grep -Eq '^warp=(on|plus)$' <<< "$trace"; then
+            ready=true
+            break
+          fi
+          echo "等待 WARP 代理就绪 (${attempt}/12)..."
+          sleep 5
+        done
+        if [ "$ready" != true ]; then
+          echo "::error::WARP 代理未就绪，停止本轮签到"
+          exit 1
+        fi
+        curl -fsS --noproxy '*' --connect-timeout 5 --max-time 15 \
+          https://api.github.com/zen >/dev/null
+        echo "WARP 代理验证通过，GitHub 直连正常"
 
     - name: 执行签到
+      timeout-minutes: 8
       env:
         ANYROUTER_ACCOUNTS: ${{ secrets.ANYROUTER_ACCOUNTS || '' }}
         AGENTROUTER_ACCOUNTS: ${{ secrets.AGENTROUTER_ACCOUNTS || '' }}
@@ -94,6 +140,17 @@ jobs:
       run: |
         uv run --no-sync checkin.py
 
+    - name: 失败网络诊断
+      if: failure()
+      timeout-minutes: 1
+      run: |
+        ip -4 route show default
+        if command -v warp-cli >/dev/null 2>&1; then
+          sudo timeout 10 warp-cli --accept-tos status || true
+        fi
+        curl -sS --noproxy '*' --connect-timeout 5 --max-time 15 \
+          -o /dev/null -w 'GitHub 直连 HTTP %{http_code}\n' https://api.github.com/zen || true
+
     - name: 保存当天通知状态
       if: always()
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -108,5 +165,13 @@ jobs:
         echo "北京时间: $(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')"
         echo ""
         echo "--- 定时执行说明 ---"
-        echo "本任务每 6 小时执行一次 (UTC 0:00, 6:00, 12:00, 18:00)"
-        echo "对应北京时间: 08:00, 14:00, 20:00, 02:00"
+        echo "本任务每 6 小时执行一次 (UTC 00:23, 06:23, 12:23, 18:23)"
+        echo "对应北京时间: 08:23, 14:23, 20:23, 02:23"
+
+    - name: 关闭 WARP 代理
+      if: always()
+      timeout-minutes: 1
+      run: |
+        if command -v warp-cli >/dev/null 2>&1; then
+          sudo timeout 15 warp-cli --accept-tos disconnect
+        fi
