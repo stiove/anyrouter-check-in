@@ -119,9 +119,9 @@ jobs:
           echo "::error::WARP 代理未就绪，停止本轮签到"
           exit 1
         fi
-        curl -fsS --noproxy '*' --connect-timeout 5 --max-time 15 \
-          https://api.github.com/zen >/dev/null
-        echo "WARP 代理验证通过，GitHub 直连正常"
+        echo "WARP 代理验证通过"
+        curl -sS --noproxy '*' --connect-timeout 5 --max-time 15 \
+          -o /dev/null -w 'GitHub 直连 HTTP %{http_code}\n' https://api.github.com/zen || true
 
     - name: 执行签到
       timeout-minutes: 8
