@@ -4,7 +4,7 @@
 
 **维护开源不易，如果本项目帮助到了你，请帮忙点个 Star，谢谢!**
 
-通过同一个 GitHub Actions 定时任务兼容 AnyRouter 与 AgentRouter 多账号签到。AnyRouter 使用 Cookie + `api_user`，AgentRouter 使用邮箱 + 密码登录，并通过系统日志中的实际到账记录确认签到结果。
+通过同一个 GitHub Actions 定时任务兼容 AnyRouter 与 AgentRouter 多账号签到。AnyRouter 使用用户名或邮箱 + 密码登录，获取短期 JWT 后调用新版签到接口。AgentRouter 使用邮箱 + 密码登录，并通过系统日志中的实际到账记录确认签到结果。
 
 ## 功能特性
 
@@ -36,21 +36,12 @@
 
 #### AnyRouter
 
-1. **Cookies**: 用于身份验证
-2. **API User**: 用于请求头的 new-api-user 参数
+1. **Username**: 登录用户名或邮箱
+2. **Password**: 登录密码
 
-#### 获取 Cookies：
+AnyRouter 于 2026-11-29 升级后使用 JWT 认证，签到接口改为 `/api/user/checkin`。请将旧 `cookies` / `api_user` 配置替换为 `username` / `password`。脚本通过 `/api/user/login` 获取访问令牌，令牌只用于当前账号会话。
 
-1. 打开浏览器，访问 https://anyrouter.top/
-2. 登录你的账户
-3. 打开开发者工具 (F12)
-4. 切换到 "Application" 或 "存储" 选项卡
-5. 找到 "Cookies" 选项
-6. 复制所有 cookies
-
-#### 获取 API User：
-
-通常在网站的用户设置或 API 设置中可以找到，每个账号都有唯一的标识。
+通过 LinuxDO 或 GitHub OAuth 登录且尚未设置密码的账号，需要先在网站“安全与访问”页面完成密码设置，再配置 Secret。启用两步验证或需要交互验证的账号无法使用此无人值守登录流程。
 
 #### AgentRouter
 
@@ -81,27 +72,23 @@ AgentRouter（`https://agentrouter.org/`）直接配置登录邮箱和密码，�
 
 下面每个平台先给最小必填形态，可选字段单独列在后面。
 
-#### `ANYROUTER_ACCOUNTS`（Cookie + api_user）
+#### `ANYROUTER_ACCOUNTS`（用户名 + 密码）
 
 | 字段 | 必填 | 类型 | 说明 |
 | ---- | ---- | ---- | ---- |
-| `cookies` | 是 | object 或 string | 至少包含 `session`；也可直接填 `"a=1; b=2"` 形式的 Cookie 字符串 |
-| `api_user` | 是 | string | 请求头 `New-Api-User` 的值，正常是 5 位数字 |
+| `username` | 是 | string | AnyRouter 登录用户名或邮箱 |
+| `password` | 是 | string | AnyRouter 登录密码 |
 | `name` | 否 | string | 通知中显示的账号名称，省略时依次显示 `账号 1`、`账号 2` |
 
 ```json
 [
   {
-    "cookies": {
-      "session": "account1_session_value"
-    },
-    "api_user": "account1_api_user_id"
+    "username": "account1_username",
+    "password": "account1_password"
   },
   {
-    "cookies": {
-      "session": "account2_session_value"
-    },
-    "api_user": "account2_api_user_id"
+    "username": "account2_username",
+    "password": "account2_password"
   }
 ]
 ```
@@ -143,16 +130,6 @@ AgentRouter（`https://agentrouter.org/`）直接配置登录邮箱和密码，�
 
 以上 JSON 在 GitHub Secret 中可以换行排版；本地 `.env` 文件有额外限制，见[环境变量配置](#环境变量配置)。
 
-接下来获取 AnyRouter 的 cookies 与 api_user 的值。
-
-通过 F12 工具，切到 Application 面板，拿到 session 的值，最好重新登录下，该值 1 个月有效期，但有可能提前失效，失效后报 401 错误，到时请再重新获取。
-
-![获取 cookies](./assets/request-session.png)
-
-通过 F12 工具，切到 Network 面板，可以过滤下，只要 Fetch/XHR，找到带 `New-Api-User`，这个值正常是 5 位数，如果是负数或者个位数，正常是未登录。
-
-![获取 api_user](./assets/request-api-user.png)
-
 ### 5. 启用 GitHub Actions
 
 1. 在你的仓库中，点击 "Actions" 选项卡
@@ -172,18 +149,18 @@ AgentRouter（`https://agentrouter.org/`）直接配置登录邮箱和密码，�
 
 ## 执行时间
 
-- 脚本每 6 小时执行一次（UTC 00:23、06:23、12:23、18:23 → 北京时间 08:23、14:23、20:23、02:23）
+- 脚本每 6 小时执行一次（UTC 00:41、06:41、12:41、18:41 → 北京时间 08:41、14:41、20:41、02:41）
 - 保活工作流每月 15 日北京时间 11:37 执行
 - 你也可以随时手动触发签到
 - GitHub 定时调度可能延迟或丢弃。手动运行成功只说明执行链路可用，自动运行是否恢复应以新的 `schedule` 记录为准。
 
 ## 注意事项
 
-- AnyRouter 请确保 cookies 与 API User 正确；AgentRouter 请确保邮箱与密码正确
+- AnyRouter 请确保用户名与密码正确；AgentRouter 请确保邮箱与密码正确
 - 可以在 Actions 页面查看详细的运行日志
 - 支持部分账号失败：只要本轮至少有一个账号新签到成功，整个任务就不会失败；若本轮没有新成功且仍有失败账号，Actions 会返回失败；全部为“今日已签”或等待状态且没有失败时正常结束
 - `WAF_CACHE_TTL` 默认为 2 小时；在 GitHub 托管 Runner 中，`.waf_cache.json` 通常不会跨定时任务保留，因此主要收益是单次任务内复用，不影响功能正确性
-- 报 401 错误，请重新获取 cookies，理论 1 个月失效，但有 Bug，详见 [#6](https://github.com/millylee/anyrouter-check-in/issues/6)
+- AnyRouter 报 401 时检查登录是否成功；旧 Cookie 配置需要迁移到用户名与密码
 - 请求 200，但出现 Error 1040（08004）：Too many connections，官方数据库问题，目前已修复，但遇到几次了，详见 [#7](https://github.com/millylee/anyrouter-check-in/issues/7)
 
 ## 开启通知
@@ -244,8 +221,8 @@ AgentRouter（`https://agentrouter.org/`）直接配置登录邮箱和密码，�
 如果签到失败，请检查：
 
 1. **账号配置格式是否正确** - 必须是 JSON 数组格式
-2. **cookies 是否过期** - session 值通常 1 个月有效期
-3. **API User 是否正确** - 正常是 5 位数字
+2. **AnyRouter 配置是否已迁移** - 使用 `username` / `password`，替换旧 `cookies` / `api_user`
+3. **AnyRouter 是否可以密码登录** - OAuth 账号需先设置密码；交互安全验证会阻止自动登录
 4. **AgentRouter 邮箱或密码是否正确** - 登录失败时更新 `AGENTROUTER_ACCOUNTS`
 5. **AgentRouter 系统日志是否可读** - 成功判定依赖 `/api/log/self` 的到账记录
 6. **网站是否更改了签到接口** - 查看 Network 面板确认
@@ -255,7 +232,7 @@ AgentRouter（`https://agentrouter.org/`）直接配置登录邮箱和密码，�
 
 | 错误                 | 原因                | 解决方法               |
 | -------------------- | ------------------- | ---------------------- |
-| 401 Unauthorized     | cookies 过期或无效  | 重新获取 session 值    |
+| 401 Unauthorized     | 访问令牌失效或登录失败 | 检查账号密码，重新执行登录流程 |
 | WAF cookies 获取失败 | Cloudflare 验证问题 | 脚本会自动重试 3 次    |
 | HTTP 200 但返回 WAF/网关 HTML | WAF Cookie 未生效或网关仍在拦截 | 查看日志中的 Content-Type、Content-Encoding 与 URL 诊断，刷新 cookies 后重试 |
 | 今日已签到           | 24 小时内已签到过   | 无需处理，等待下次执行 |
@@ -264,7 +241,7 @@ AgentRouter（`https://agentrouter.org/`）直接配置登录邮箱和密码，�
 
 ### GitHub Actions 网络与调度
 
-签到任务固定使用 Ubuntu 24.04，通过 Cloudflare 官方软件源安装固定版本的 WARP 客户端，并以 MASQUE 本地代理模式运行。`CHECKIN_PROXY=http://127.0.0.1:40000` 只供签到 HTTP 客户端和两个平台的 Playwright 浏览器使用；GitHub Runner、依赖下载及通知仍使用原有网络出口。初始化会同时检查 WARP 代理和 GitHub 直连，代理不可用时明确失败，不自动改用直连签到。
+签到任务固定使用 Ubuntu 24.04，通过 Cloudflare 官方软件源安装当前稳定版 WARP 客户端，在日志中记录实际版本，并以 MASQUE 本地代理模式运行。官方源可能移除旧版本，因此安装时使用当前源提供的软件包。`CHECKIN_PROXY=http://127.0.0.1:40000` 供签到 HTTP 客户端和两个平台的 Playwright 浏览器使用；GitHub Runner、依赖下载及通知使用原有网络出口。初始化同时检查 WARP 代理和 GitHub 直连，代理不可用时明确失败。客户端版本随官方源更新，代理检查用于检测运行时兼容性。
 
 整个签到任务限制为 20 分钟，代理初始化和签到步骤各限制为 8 分钟。同一分支的签到任务串行执行，避免手动与定时任务同时处理账号。失败时打印代理状态和 GitHub 连通性诊断。
 
@@ -299,8 +276,8 @@ uv run checkin.py
 > ⚠️ **`.env` 里的 JSON 必须写成一行。** `python-dotenv` 不支持裸值跨行，多行 JSON 会被解析成错误的键值对导致启动失败。若确实需要换行，必须用单引号把整段 JSON 包起来。
 
 ```bash
-# AnyRouter（可选，单行 JSON）
-ANYROUTER_ACCOUNTS=[{"cookies":{"session":"your_session_value"},"api_user":"your_api_user_id"}]
+# AnyRouter（可选，用户名或邮箱 + 密码，单行 JSON）
+ANYROUTER_ACCOUNTS=[{"username":"your_username","password":"your_password"}]
 
 # AgentRouter（可选，单行 JSON）
 AGENTROUTER_ACCOUNTS=[{"email":"user@example.com","password":"your_password"}]

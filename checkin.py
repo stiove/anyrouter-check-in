@@ -77,8 +77,8 @@ def get_checkin_proxy() -> str | None:
 
 
 class AccountConfig(TypedDict):
-	cookies: str | dict[str, str]
-	api_user: str
+	username: str
+	password: str
 	name: NotRequired[str]
 
 
@@ -573,15 +573,6 @@ def build_plain_text_notification(
 	return '\n\n'.join(sections)
 
 
-def mask_sensitive(value: str, visible_chars: int = 4) -> str:
-	"""脱敏敏感信息，保留首尾字符"""
-	if not value:
-		return '***'
-	if len(value) <= visible_chars * 2:
-		return '*' * len(value)
-	return value[:visible_chars] + '*' * (len(value) - visible_chars * 2) + value[-visible_chars:]
-
-
 def load_account_config(env_name: str, provider: str, required_fields: tuple[str, ...]) -> list[dict] | None:
 	"""加载并验证一个平台的 JSON 多账号配置；未配置时返回空列表。"""
 	accounts_str = os.getenv(env_name, '').strip()
@@ -607,18 +598,7 @@ def load_account_config(env_name: str, provider: str, required_fields: tuple[str
 		if missing_fields:
 			print(f'[错误] {provider} 账号 {index} 缺少必需字段: {", ".join(missing_fields)}')
 			return None
-		invalid_fields: list[str] = []
-		for field in required_fields:
-			value = account.get(field)
-			if field == 'cookies':
-				if not isinstance(value, (str, dict)):
-					invalid_fields.append(field)
-				elif isinstance(value, dict) and not all(
-					isinstance(key, str) and isinstance(cookie_value, str) for key, cookie_value in value.items()
-				):
-					invalid_fields.append(field)
-			elif not isinstance(value, str):
-				invalid_fields.append(field)
+		invalid_fields = [field for field in required_fields if not isinstance(account.get(field), str)]
 		if invalid_fields:
 			print(f'[错误] {provider} 账号 {index} 字段类型无效: {", ".join(invalid_fields)}')
 			return None
@@ -630,10 +610,16 @@ def load_account_config(env_name: str, provider: str, required_fields: tuple[str
 
 
 def load_accounts() -> list[AccountConfig] | None:
-	"""加载 AnyRouter Cookie + api_user 账号。"""
+	"""加载 AnyRouter 用户名和密码，提示旧配置迁移。"""
+	accounts = load_account_config('ANYROUTER_ACCOUNTS', 'AnyRouter', ())
+	if accounts is None:
+		return None
+	if any('cookies' in account or 'api_user' in account for account in accounts):
+		print('[错误] ANYROUTER_ACCOUNTS 已改用 username/password，请替换旧 cookies/api_user 配置')
+		return None
 	return cast(
 		list[AccountConfig] | None,
-		load_account_config('ANYROUTER_ACCOUNTS', 'AnyRouter', ('cookies', 'api_user')),
+		load_account_config('ANYROUTER_ACCOUNTS', 'AnyRouter', ('username', 'password')),
 	)
 
 
@@ -643,22 +629,6 @@ def load_agentrouter_accounts() -> list[AgentRouterAccountConfig] | None:
 		list[AgentRouterAccountConfig] | None,
 		load_account_config('AGENTROUTER_ACCOUNTS', 'AgentRouter', ('email', 'password')),
 	)
-
-
-def parse_cookies(cookies_data):
-	"""解析 cookies 数据"""
-	if isinstance(cookies_data, dict):
-		return cookies_data
-
-	if isinstance(cookies_data, str):
-		cookies_dict = {}
-		for cookie in cookies_data.split(';'):
-			if '=' in cookie:
-				key, value = cookie.strip().split('=', 1)
-				cookies_dict[key] = value
-		return cookies_dict
-	print(f'[警告] cookies 数据类型无效 ({type(cookies_data).__name__})，期望 dict 或 str')
-	return {}
 
 
 def describe_http_response(response: httpx2.Response) -> str:
@@ -694,43 +664,28 @@ def parse_anyrouter_json(response: httpx2.Response, endpoint: str) -> dict[str, 
 	return payload
 
 
-async def precheck_account(account_info: AccountConfig, account_index: int) -> tuple[bool, str | None]:
-	"""预检账号状态：验证 session 有效性，无需 WAF cookies。
-	返回 (session_valid, error_msg)"""
-	account_name = account_info.get('name') or f'账号 {account_index + 1}'
-	api_user = account_info.get('api_user', '')
-	if not api_user:
-		return False, '缺少 api_user'
-
-	user_cookies = parse_cookies(account_info.get('cookies', {}))
-	if not user_cookies:
-		return False, 'cookies 格式无效'
-
-	headers = build_headers(api_user)
-	try:
-		async with httpx2.AsyncClient(
-			http2=True, timeout=DEFAULT_TIMEOUT, cookies=user_cookies, proxy=get_checkin_proxy()
-		) as client:
-			response = await client.get(f'{ANYROUTER_BASE_URL}/api/user/self', headers=headers, timeout=DEFAULT_TIMEOUT)
-			if response.status_code in {200, 403} and is_html_response(response):
-				parse_anyrouter_json(response, '/api/user/self')
-			if response.status_code == 401:
-				print(f'[预检] {account_name}: session 已过期 (HTTP 401)，请更新 cookies')
-				return False, 'session 已过期 (HTTP 401)，请更新 cookies'
-			if response.status_code == 200:
-				data = parse_anyrouter_json(response, '/api/user/self')
-				if data.get('success'):
-					print(f'[预检] {account_name}: session 有效')
-					return True, None
-				return False, data.get('message', '未知错误')
-			return False, f'HTTP {response.status_code}'
-	except RuntimeError as e:
-		print(f'[预检] {account_name}: {str(e)[:160]}，继续获取 WAF cookies')
-		return True, None
-	except Exception as e:
-		print(f'[预检] {account_name}: 预检请求失败 - {str(e)[:50]}')
-		# 预检失败不阻断，仍尝试后续流程
-		return True, None
+async def login_anyrouter(client: httpx2.AsyncClient, account: AccountConfig, account_name: str) -> dict[str, str]:
+	"""登录后仅在当前账号会话中使用短期访问令牌。"""
+	response = await request_anyrouter(
+		client,
+		'POST',
+		'/api/user/login',
+		build_headers(),
+		account_name,
+		json_body={'username': account['username'], 'password': account['password']},
+	)
+	payload = parse_anyrouter_json(response, '/api/user/login')
+	if response.status_code != 200 or payload.get('success') is not True:
+		raise RuntimeError(f'AnyRouter 登录失败 (HTTP {response.status_code})，请检查用户名、密码及安全验证设置')
+	data = payload.get('data')
+	if not isinstance(data, dict):
+		raise RuntimeError('AnyRouter 登录响应缺少认证数据')
+	if data.get('require_2fa'):
+		raise RuntimeError('AnyRouter 账号需要两步验证，无法自动登录')
+	token = data.get('access_token')
+	if not isinstance(token, str) or not token.strip():
+		raise RuntimeError('AnyRouter 登录响应缺少 access_token')
+	return build_headers(token)
 
 
 async def validate_waf_cookies(cookies: dict[str, str]) -> bool:
@@ -738,8 +693,7 @@ async def validate_waf_cookies(cookies: dict[str, str]) -> bool:
 	if not all(isinstance(cookies.get(name), str) and cookies[name] for name in WAF_COOKIE_NAMES):
 		return False
 	waf_cookies = {name: cookies[name] for name in WAF_COOKIE_NAMES}
-	headers = build_headers('')
-	headers.pop('new-api-user')
+	headers = build_headers()
 	try:
 		async with httpx2.AsyncClient(
 			http2=True, timeout=DEFAULT_TIMEOUT, cookies=waf_cookies, proxy=get_checkin_proxy()
@@ -768,7 +722,7 @@ async def get_single_waf_cookies(browser: Browser, account_name: str) -> dict[st
 		print(f'[处理中] {account_name}: 访问登录页获取 WAF cookies...')
 		start_time = time.monotonic()
 
-		await page.goto(f'{ANYROUTER_BASE_URL}/login', wait_until='networkidle', timeout=DEFAULT_TIMEOUT * 1000)
+		await page.goto(f'{ANYROUTER_BASE_URL}/sign-in', wait_until='networkidle', timeout=DEFAULT_TIMEOUT * 1000)
 
 		try:
 			await page.wait_for_function('document.readyState === "complete"', timeout=5000)
@@ -880,12 +834,15 @@ async def request_anyrouter(
 	endpoint: str,
 	headers: dict[str, str],
 	account_name: str,
+	*,
+	json_body: dict[str, str] | None = None,
 ) -> httpx2.Response:
 	"""统一重试 AnyRouter 请求；遇到 HTML 时只刷新 WAF cookies，不重跑账号。"""
 	for attempt in range(MAX_RETRIES):
 		try:
+			request_options = {'json': json_body} if json_body is not None else {}
 			response = await client.request(
-				method, f'{ANYROUTER_BASE_URL}{endpoint}', headers=headers, timeout=DEFAULT_TIMEOUT
+				method, f'{ANYROUTER_BASE_URL}{endpoint}', headers=headers, timeout=DEFAULT_TIMEOUT, **request_options
 			)
 			if response.status_code == 429 or response.status_code >= 500:
 				response.raise_for_status()
@@ -944,21 +901,23 @@ async def get_user_info(
 	return None, None
 
 
-def build_headers(api_user: str) -> dict[str, str]:
+def build_headers(access_token: str = '') -> dict[str, str]:
 	"""构建请求头"""
-	return {
+	headers = {
 		'User-Agent': DEFAULT_USER_AGENT,
 		'Accept': 'application/json, text/plain, */*',
 		'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
 		'Accept-Encoding': 'gzip, deflate',
-		'Referer': f'{ANYROUTER_BASE_URL}/console',
+		'Referer': f'{ANYROUTER_BASE_URL}/profile',
 		'Origin': ANYROUTER_BASE_URL,
 		'Connection': 'keep-alive',
 		'Sec-Fetch-Dest': 'empty',
 		'Sec-Fetch-Mode': 'cors',
 		'Sec-Fetch-Site': 'same-origin',
-		'new-api-user': api_user,
 	}
+	if access_token:
+		headers['Authorization'] = f'Bearer {access_token}'
+	return headers
 
 
 async def do_checkin_request(
@@ -969,25 +928,22 @@ async def do_checkin_request(
 	checkin_headers.update({'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest'})
 
 	try:
-		response = await request_anyrouter(client, 'POST', '/api/user/sign_in', checkin_headers, account_name)
+		response = await request_anyrouter(client, 'POST', '/api/user/checkin', checkin_headers, account_name)
 		print(f'[响应] {account_name}: HTTP 状态码 {response.status_code}')
 
 		if response.status_code == 200:
-			try:
-				result = parse_anyrouter_json(response, '/api/user/sign_in')
-				if result.get('ret') == 1 or result.get('code') == 0 or result.get('success'):
-					return True, None
-				else:
-					error_msg = result.get('msg', result.get('message', '未知错误'))
-					return False, error_msg
-			except RuntimeError as e:
-				content_type = response.headers.get('content-type', '').lower()
-				if 'text/plain' in content_type and response.text.strip().lower() in {'success', 'ok'}:
-					return True, None
-				return False, str(e)
+			result = parse_anyrouter_json(response, '/api/user/checkin')
+			if result.get('success') is True:
+				return True, None
+			error_msg = str(result.get('message') or '签到接口返回失败')
+			if any(
+				marker in error_msg.lower() for marker in ('已签到', '已经签到', 'already checked in', 'already signed')
+			):
+				return False, '今日已签到'
+			return False, error_msg
 		else:
 			if response.status_code == 401:
-				return False, 'session 已过期 (HTTP 401)，请更新 cookies'
+				return False, '访问令牌失效 (HTTP 401)，请重新登录'
 			return False, f'HTTP {response.status_code}'
 	except AnyRouterWafError as e:
 		return False, str(e)
@@ -1002,37 +958,7 @@ async def check_in_account(
 	account_name = account_info.get('name') or f'账号 {account_index + 1}'
 	print(f'\n[处理中] 开始处理 {account_name}')
 
-	# 解析账号配置
-	cookies_data = account_info.get('cookies', {})
-	api_user = account_info.get('api_user', '')
-	account_key = build_account_key('AnyRouter', api_user or f'index:{account_index}')
-
-	if not api_user:
-		print(f'[失败] {account_name}: 未找到 API user 标识')
-		return make_result(
-			success=False,
-			account_index=account_index,
-			provider='AnyRouter',
-			account_name=account_name,
-			account_key=account_key,
-			error='缺少 api_user',
-		)
-
-	# 日志脱敏
-	print(f'[信息] {account_name}: API user: {mask_sensitive(api_user)}')
-
-	# 解析用户 cookies
-	user_cookies = parse_cookies(cookies_data)
-	if not user_cookies:
-		print(f'[失败] {account_name}: 配置格式无效')
-		return make_result(
-			success=False,
-			account_index=account_index,
-			provider='AnyRouter',
-			account_name=account_name,
-			account_key=account_key,
-			error='cookies 格式无效',
-		)
+	account_key = build_account_key('AnyRouter', account_info['username'])
 
 	# 检查 WAF cookies
 	if not waf_cookies:
@@ -1046,15 +972,17 @@ async def check_in_account(
 			error='WAF cookies 获取失败',
 		)
 
-	# 合并 cookies
-	all_cookies = {**user_cookies, **waf_cookies}
-
-	# 构建请求头
-	headers = build_headers(api_user)
-
 	async with httpx2.AsyncClient(
-		http2=True, timeout=DEFAULT_TIMEOUT, cookies=all_cookies, proxy=get_checkin_proxy()
+		http2=True,
+		timeout=DEFAULT_TIMEOUT,
+		cookies={name: waf_cookies[name] for name in WAF_COOKIE_NAMES},
+		proxy=get_checkin_proxy(),
 	) as client:
+		try:
+			headers = await login_anyrouter(client, account_info, account_name)
+		except (httpx2.HTTPError, RuntimeError) as error:
+			message = str(error) if isinstance(error, RuntimeError) else type(error).__name__
+			return make_anyrouter_failure(account_info, account_index, message)
 		# 获取签到前的余额
 		balance_before, info_before = await get_user_info(client, headers, account_name)
 		if info_before:
@@ -1452,59 +1380,37 @@ async def check_in_agentrouter_account(
 
 
 def make_anyrouter_failure(account: AccountConfig, account_index: int, error: str) -> CheckinResult:
-	api_user = account.get('api_user', '')
+	username = account.get('username', '')
 	return make_result(
 		success=False,
 		account_index=account_index,
 		provider='AnyRouter',
 		account_name=account.get('name') or f'账号 {account_index + 1}',
-		account_key=build_account_key('AnyRouter', api_user or f'index:{account_index}'),
+		account_key=build_account_key('AnyRouter', username or f'index:{account_index}'),
 		error=error,
 	)
 
 
 async def run_anyrouter_checkins(accounts: list[AccountConfig]) -> list[CheckinResult]:
-	"""执行 AnyRouter 账号预检、WAF 获取和签到。"""
+	"""获取 WAF cookies，并在独立会话中登录和签到。"""
 	if not accounts:
 		return []
 	print(f'[系统] AnyRouter: 发现 {len(accounts)} 个账号')
-	precheck_results = await asyncio.gather(
-		*(precheck_account(account, index) for index, account in enumerate(accounts)), return_exceptions=True
+	try:
+		waf_cookies_list = await get_all_waf_cookies(len(accounts))
+	except Exception as error:
+		print(f'[失败] AnyRouter: WAF cookies 获取阶段异常 - {type(error).__name__}')
+		waf_cookies_list = [None] * len(accounts)
+	raw_results = await asyncio.gather(
+		*(check_in_account(account, index, waf_cookies_list[index]) for index, account in enumerate(accounts)),
+		return_exceptions=True,
 	)
-	valid_indices: list[int] = []
-	results_by_index: dict[int, CheckinResult] = {}
-	for index, result in enumerate(precheck_results):
-		if isinstance(result, BaseException):
-			results_by_index[index] = make_anyrouter_failure(accounts[index], index, f'预检异常: {result}')
-		elif result[0]:
-			valid_indices.append(index)
-		else:
-			results_by_index[index] = make_anyrouter_failure(accounts[index], index, result[1] or '预检失败')
-
-	if valid_indices:
-		try:
-			waf_cookies_list = await get_all_waf_cookies(len(valid_indices))
-		except Exception as e:
-			# 浏览器无法启动时不能让异常逃逸，否则整轮签到中断且不发失败通知。
-			print(f'[失败] AnyRouter: WAF cookies 获取阶段异常 - {str(e)[:100]}')
-			waf_cookies_list = [None] * len(valid_indices)
-		signin_results = await asyncio.gather(
-			*(
-				check_in_account(accounts[account_index], account_index, waf_cookies_list[valid_index])
-				for valid_index, account_index in enumerate(valid_indices)
-			),
-			return_exceptions=True,
-		)
-		for valid_index, account_index in enumerate(valid_indices):
-			result = signin_results[valid_index]
-			if isinstance(result, BaseException):
-				results_by_index[account_index] = make_anyrouter_failure(
-					accounts[account_index], account_index, f'处理异常: {result}'
-				)
-			else:
-				results_by_index[account_index] = result
-
-	return [results_by_index[index] for index in range(len(accounts))]
+	return [
+		make_anyrouter_failure(accounts[index], index, f'处理异常: {type(result).__name__}')
+		if isinstance(result, BaseException)
+		else result
+		for index, result in enumerate(raw_results)
+	]
 
 
 def make_agentrouter_failure(account: AgentRouterAccountConfig, account_index: int, error: str) -> CheckinResult:

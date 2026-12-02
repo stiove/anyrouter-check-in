@@ -1,7 +1,7 @@
 name: Router 自动签到
 on:
   schedule:
-    - cron: '23 */6 * * *'  # 每6小时执行一次，北京时间 02:23、08:23、14:23、20:23
+    - cron: '41 */6 * * *'  # 每6小时执行一次，北京时间 02:41、08:41、14:41、20:41
   workflow_dispatch:
 
 permissions:
@@ -19,18 +19,17 @@ jobs:
     env:
       PYTHONIOENCODING: utf-8
       CHECKIN_PROXY: http://127.0.0.1:40000
-      WARP_VERSION: '2026.8.2115.0'
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         persist-credentials: false
 
-    - uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+    - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
       with:
-        version: "0.12.5"
+        version: "0.13.12"
         enable-cache: true
 
-    - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: '3.11'
 
@@ -89,7 +88,8 @@ jobs:
         echo "deb [arch=amd64 signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ noble main" \
           | sudo tee /etc/apt/sources.list.d/cloudflare-client.list
         sudo apt-get update -o Acquire::Retries=3
-        sudo apt-get install --yes --no-install-recommends "cloudflare-warp=${WARP_VERSION}"
+        sudo apt-get install --yes --no-install-recommends cloudflare-warp
+        dpkg-query --show --showformat='${Package} ${Version}\n' cloudflare-warp
         sudo systemctl start warp-svc
 
         for attempt in $(seq 1 15); do
@@ -165,8 +165,8 @@ jobs:
         echo "北京时间: $(TZ=Asia/Shanghai date '+%Y-%m-%d %H:%M:%S')"
         echo ""
         echo "--- 定时执行说明 ---"
-        echo "本任务每 6 小时执行一次 (UTC 00:23, 06:23, 12:23, 18:23)"
-        echo "对应北京时间: 08:23, 14:23, 20:23, 02:23"
+        echo "本任务每 6 小时执行一次 (UTC 00:41, 06:41, 12:41, 18:41)"
+        echo "对应北京时间: 08:41, 14:41, 20:41, 02:41"
 
     - name: 关闭 WARP 代理
       if: always()

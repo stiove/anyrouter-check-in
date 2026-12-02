@@ -18,7 +18,7 @@ sys.path.insert(0, str(project_root))
 import checkin
 
 REQUIRED_ACCOUNT_FIELDS = {
-	'ANYROUTER_ACCOUNTS': ('cookies', 'api_user'),
+	'ANYROUTER_ACCOUNTS': ('username', 'password'),
 	'AGENTROUTER_ACCOUNTS': ('email', 'password'),
 }
 
@@ -62,7 +62,7 @@ def test_checkin_proxy_rejects_invalid_configuration_without_exposing_value(monk
 def test_anyrouter_requests_use_the_proxy_without_bypassing_failures(monkeypatch, proxy_status):
 	"""用本地 HTTP 代理承接不可解析的目标域名，验证真实请求路径和 Cookie 隔离。"""
 	requests: list[tuple[str, str, str]] = []
-	account = {'cookies': {'session': 'account-session'}, 'api_user': '123'}
+	account = {'username': 'account', 'password': 'private-password'}
 	waf_cookies = {name: 'waf-cookie' for name in checkin.WAF_COOKIE_NAMES}
 	monkeypatch.setattr(checkin, 'ANYROUTER_BASE_URL', 'http://router.invalid')
 
@@ -71,11 +71,19 @@ def test_anyrouter_requests_use_the_proxy_without_bypassing_failures(monkeypatch
 			head = (await reader.readuntil(b'\r\n\r\n')).decode('ascii')
 			request_line, *header_lines = head.split('\r\n')
 			method, target, _ = request_line.split(' ', 2)
-			headers = dict(line.lower().split(': ', 1) for line in header_lines if ': ' in line)
+			headers = {
+				key.lower(): value for key, value in (line.split(': ', 1) for line in header_lines if ': ' in line)
+			}
+			request_body = await reader.readexactly(int(headers.get('content-length', '0')))
 			requests.append((method, target, headers.get('cookie', '')))
-			body = json.dumps(
-				{'success': proxy_status == 200, 'data': {'quota': len(requests) * 500000, 'used_quota': 0}}
-			).encode('utf-8')
+			data = {'quota': len(requests) * 500000, 'used_quota': 0}
+			if target.endswith('/login'):
+				assert json.loads(request_body) == account
+				assert 'authorization' not in headers
+				data = {'access_token': 'account-token'}
+			elif len(requests) > 1:
+				assert headers['authorization'] == 'Bearer account-token'
+			body = json.dumps({'success': proxy_status == 200, 'data': data}).encode('utf-8')
 			writer.write(
 				f'HTTP/1.1 {proxy_status} Proxy response\r\nContent-Type: application/json\r\n'
 				f'Content-Length: {len(body)}\r\nConnection: close\r\n\r\n'.encode('ascii')
@@ -91,12 +99,11 @@ def test_anyrouter_requests_use_the_proxy_without_bypassing_failures(monkeypatch
 		async with server:
 			port = server.sockets[0].getsockname()[1]
 			monkeypatch.setenv('CHECKIN_PROXY', f'http://127.0.0.1:{port}')
-			precheck = await checkin.precheck_account(account, 0)
+			valid = await checkin.validate_waf_cookies(waf_cookies)
 			if proxy_status != 200:
-				assert precheck == (False, 'HTTP 502')
+				assert valid is False
 				return
-			assert precheck == (True, None)
-			assert await checkin.validate_waf_cookies(waf_cookies) is True
+			assert valid is True
 			result = await checkin.check_in_account(account, 0, waf_cookies)
 			assert result['success'] is True
 
@@ -105,10 +112,9 @@ def test_anyrouter_requests_use_the_proxy_without_bypassing_failures(monkeypatch
 	assert all(target.startswith('http://router.invalid/api/user/') for _, target, _ in requests)
 	if proxy_status == 200:
 		assert len(requests) == 5
-		assert 'session=account-session' in requests[0][2]
-		assert 'session=' not in requests[1][2]
-		assert requests[3][:2] == ('POST', 'http://router.invalid/api/user/sign_in')
-		assert all('session=account-session' in cookie for _, _, cookie in requests[2:])
+		assert requests[1][:2] == ('POST', 'http://router.invalid/api/user/login')
+		assert requests[3][:2] == ('POST', 'http://router.invalid/api/user/checkin')
+		assert all('session=' not in cookie for _, _, cookie in requests)
 	else:
 		assert len(requests) == 1
 
@@ -157,39 +163,36 @@ class FakeAsyncClient:
 		return False
 
 
-def test_check_in_account_isolates_cookies_and_prefers_runtime_waf():
+def test_check_in_account_isolates_tokens_and_waf_cookies():
 	FakeAsyncClient.instances = []
 	call_counts: defaultdict[str, int] = defaultdict(int)
-	seen_cookies: list[tuple[str, str, str, str]] = []
+	seen_requests: list[tuple[str, str, str]] = []
+
+	async def fake_login(client, account, account_name):
+		assert 'session' not in client.cookies
+		return checkin.build_headers(f'token-{account["username"]}')
 
 	async def fake_get_user_info(client, headers, account_name):
 		await asyncio.sleep(0)
 		call_counts[account_name] += 1
-		seen_cookies.append(
-			(account_name, headers['new-api-user'], client.cookies['session'], client.cookies['acw_tc'])
-		)
+		seen_requests.append((account_name, headers['Authorization'], client.cookies['acw_tc']))
 		quota = 10.0 if call_counts[account_name] == 1 else 11.0
-		return {'quota': quota, 'used_quota': 0.0}, f'session={client.cookies["session"]}'
+		return {'quota': quota, 'used_quota': 0.0}, f'余额 {quota}'
 
 	async def fake_do_checkin_request(client, headers, account_name):
 		await asyncio.sleep(0)
-		seen_cookies.append(
-			(f'{account_name}-sign-in', headers['new-api-user'], client.cookies['session'], client.cookies['acw_tc'])
-		)
+		seen_requests.append((f'{account_name}-checkin', headers['Authorization'], client.cookies['acw_tc']))
 		return True, None
 
 	async def run_accounts():
 		return await asyncio.gather(
 			checkin.check_in_account(
-				{'cookies': {'session': 'session-1'}, 'api_user': 'user-1'},
+				{'username': 'user-1', 'password': 'password-1'},
 				0,
-				{'acw_tc': 'fresh-waf', 'cdn_sec_tc': 'fresh-cdn', 'acw_sc__v2': 'fresh-v2'},
+				{'acw_tc': 'fresh-waf', 'cdn_sec_tc': 'fresh-cdn', 'acw_sc__v2': 'fresh-v2', 'session': 'ignored'},
 			),
 			checkin.check_in_account(
-				{
-					'cookies': {'session': 'session-2', 'acw_tc': 'stale-user-cookie'},
-					'api_user': 'user-2',
-				},
+				{'username': 'user-2', 'password': 'password-2'},
 				1,
 				{'acw_tc': 'fresh-waf', 'cdn_sec_tc': 'fresh-cdn', 'acw_sc__v2': 'fresh-v2'},
 			),
@@ -197,21 +200,22 @@ def test_check_in_account_isolates_cookies_and_prefers_runtime_waf():
 
 	with (
 		patch('checkin.httpx2.AsyncClient', FakeAsyncClient),
+		patch('checkin.login_anyrouter', fake_login),
 		patch('checkin.get_user_info', fake_get_user_info),
 		patch('checkin.do_checkin_request', fake_do_checkin_request),
 	):
 		results = run_async(run_accounts())
 
 	assert len(FakeAsyncClient.instances) == 2
-	assert [client.cookies['session'] for client in FakeAsyncClient.instances] == ['session-1', 'session-2']
+	assert all('session' not in client.cookies for client in FakeAsyncClient.instances)
 	assert all(client.cookies['acw_tc'] == 'fresh-waf' for client in FakeAsyncClient.instances)
 	assert all(client.kwargs['http2'] is True for client in FakeAsyncClient.instances)
 	assert all(client.kwargs['timeout'] == checkin.DEFAULT_TIMEOUT for client in FakeAsyncClient.instances)
 	assert all(result['success'] for result in results)
-	assert ('账号 1', 'user-1', 'session-1', 'fresh-waf') in seen_cookies
-	assert ('账号 2', 'user-2', 'session-2', 'fresh-waf') in seen_cookies
-	assert ('账号 1-sign-in', 'user-1', 'session-1', 'fresh-waf') in seen_cookies
-	assert ('账号 2-sign-in', 'user-2', 'session-2', 'fresh-waf') in seen_cookies
+	assert ('账号 1', 'Bearer token-user-1', 'fresh-waf') in seen_requests
+	assert ('账号 2', 'Bearer token-user-2', 'fresh-waf') in seen_requests
+	assert ('账号 1-checkin', 'Bearer token-user-1', 'fresh-waf') in seen_requests
+	assert ('账号 2-checkin', 'Bearer token-user-2', 'fresh-waf') in seen_requests
 
 
 def test_load_account_configs_allow_either_provider(monkeypatch):
@@ -241,16 +245,110 @@ def test_load_account_configs_reject_non_string_credentials(monkeypatch):
 	assert checkin.load_agentrouter_accounts() is None
 
 
-def test_load_account_configs_accept_cookie_object_and_reject_invalid_values(monkeypatch):
-	monkeypatch.setenv('ANYROUTER_ACCOUNTS', '[{"cookies":{"session":"value"},"api_user":"12345"}]')
-	assert checkin.load_accounts() == [{'cookies': {'session': 'value'}, 'api_user': '12345'}]
-
-	monkeypatch.setenv('ANYROUTER_ACCOUNTS', '[{"cookies":{"session":123},"api_user":"12345"}]')
+def test_load_anyrouter_accounts_requires_password_and_reports_legacy_config(monkeypatch, capsys):
+	monkeypatch.setenv('ANYROUTER_ACCOUNTS', '[{"username":"account","password":"secret"}]')
+	assert checkin.load_accounts() == [{'username': 'account', 'password': 'secret'}]
+	monkeypatch.setenv('ANYROUTER_ACCOUNTS', '[{"cookies":{"session":"secret"},"api_user":"12345"}]')
+	assert checkin.load_accounts() is None
+	output = capsys.readouterr().out
+	assert 'username/password' in output
+	assert 'secret' not in output
+	monkeypatch.setenv('ANYROUTER_ACCOUNTS', '[{"username":"account","password":123}]')
 	assert checkin.load_accounts() is None
 
 
 def test_build_headers_uses_supported_content_encodings():
 	assert checkin.build_headers('123')['Accept-Encoding'] == 'gzip, deflate'
+	assert checkin.build_headers('123')['Authorization'] == 'Bearer 123'
+	assert 'new-api-user' not in checkin.build_headers('123')
+	assert 'Authorization' not in checkin.build_headers()
+
+
+@pytest.mark.parametrize(
+	'status_code, payload, expected_error',
+	[
+		(401, {'success': False, 'message': 'secret-password'}, '登录失败'),
+		(200, {'success': False, 'data': {'access_token': 'private-token'}}, '登录失败'),
+		(200, {'success': 'true', 'data': {'access_token': 'private-token'}}, '登录失败'),
+		(200, {'success': True, 'data': None}, '缺少认证数据'),
+		(200, {'success': True, 'data': {'require_2fa': True}}, '两步验证'),
+		(200, {'success': True, 'data': {'id': 123}}, '缺少 access_token'),
+		(200, {'success': True, 'data': {'access_token': ' '}}, '缺少 access_token'),
+	],
+)
+def test_anyrouter_login_failure_stops_checkin_without_leaking_credentials(
+	monkeypatch, capsys, status_code, payload, expected_error
+):
+	client_class = httpx2.AsyncClient
+	requests = []
+
+	def handle(request):
+		requests.append(request)
+		return httpx2.Response(status_code, json=payload)
+
+	monkeypatch.setattr(
+		checkin.httpx2, 'AsyncClient', lambda **kwargs: client_class(transport=httpx2.MockTransport(handle), **kwargs)
+	)
+	result = run_async(
+		checkin.check_in_account(
+			{'username': 'account', 'password': 'secret-password'},
+			0,
+			{name: 'waf' for name in checkin.WAF_COOKIE_NAMES},
+		)
+	)
+	assert checkin.get_result_status(result) == 'failed'
+	assert expected_error in result['error']
+	assert [request.url.path for request in requests] == ['/api/user/login']
+	assert 'secret-password' not in str(result) + capsys.readouterr().out
+	assert 'private-token' not in str(result)
+
+
+@pytest.mark.parametrize('message', ['Already checked in today', '已经签到过了', '今日已签到'])
+def test_new_checkin_duplicate_response_is_skipped(monkeypatch, message):
+	client_class = httpx2.AsyncClient
+
+	def handle(request):
+		if request.url.path == '/api/user/login':
+			return httpx2.Response(200, json={'success': True, 'data': {'access_token': 'token'}})
+		assert request.headers['authorization'] == 'Bearer token'
+		if request.url.path == '/api/user/self':
+			return httpx2.Response(200, json={'success': True, 'data': {'quota': 500000, 'used_quota': 0}})
+		assert request.url.path == '/api/user/checkin'
+		return httpx2.Response(200, json={'success': False, 'message': message})
+
+	monkeypatch.setattr(
+		checkin.httpx2, 'AsyncClient', lambda **kwargs: client_class(transport=httpx2.MockTransport(handle), **kwargs)
+	)
+	result = run_async(
+		checkin.check_in_account(
+			{'username': 'account', 'password': 'password'},
+			0,
+			{name: 'waf' for name in checkin.WAF_COOKIE_NAMES},
+		)
+	)
+	assert checkin.get_result_status(result) == 'skipped'
+	assert checkin.get_run_exit_code(0, 0) == 0
+
+
+def test_anyrouter_batch_survives_an_account_exception(monkeypatch):
+	monkeypatch.setattr(checkin, 'get_all_waf_cookies', AsyncMock(return_value=[{}, {}]))
+
+	async def fake_checkin(account, index, waf):
+		if index == 0:
+			raise ValueError('sensitive-response')
+		return checkin.make_result(success=True, account_index=index, provider='AnyRouter', account_name='second')
+
+	monkeypatch.setattr(checkin, 'check_in_account', fake_checkin)
+	results = run_async(
+		checkin.run_anyrouter_checkins(
+			[
+				{'username': 'first', 'password': 'password'},
+				{'username': 'second', 'password': 'password'},
+			]
+		)
+	)
+	assert [checkin.get_result_status(result) for result in results] == ['failed', 'success']
+	assert 'sensitive-response' not in str(results)
 
 
 def test_parse_anyrouter_json_reports_waf_html_response():
@@ -303,7 +401,7 @@ def test_do_checkin_request_retries_retryable_status_and_honors_retry_after(monk
 	assert delays == [4.0]
 
 
-@pytest.mark.parametrize('method, endpoint', [('GET', '/api/user/self'), ('POST', '/api/user/sign_in')])
+@pytest.mark.parametrize('method, endpoint', [('GET', '/api/user/self'), ('POST', '/api/user/checkin')])
 @pytest.mark.parametrize(
 	'status_code, content_type', [(200, 'text/html'), (200, 'application/json'), (403, 'text/html')]
 )
@@ -364,7 +462,7 @@ def test_do_checkin_request_stops_after_persistent_waf_html(monkeypatch):
 
 	success, error = run_async(exercise())
 	assert success is False
-	assert error and '/api/user/sign_in 返回WAF/网关 HTML' in error and 'Content-Type text/html' in error
+	assert error and '/api/user/checkin 返回WAF/网关 HTML' in error and 'Content-Type text/html' in error
 	assert len(requests) == checkin.MAX_RETRIES
 	assert refresh.await_count == checkin.MAX_RETRIES - 1
 	assert [call.args[0] for call in sleep.await_args_list] == [1.0, 2.0]
@@ -387,14 +485,14 @@ def test_do_checkin_request_preserves_waf_diagnostic_when_refresh_fails(monkeypa
 
 	success, error = run_async(exercise())
 	assert success is False
-	assert error and '/api/user/sign_in 返回WAF/网关 HTML' in error and '刷新 WAF cookies 失败' in error
+	assert error and '/api/user/checkin 返回WAF/网关 HTML' in error and '刷新 WAF cookies 失败' in error
 	assert len(requests) == 1
 	refresh.assert_awaited_once_with(1, force_refresh=True)
 
 
 @pytest.mark.parametrize(
 	'status_code, payload, expected_error',
-	[(401, {'success': False}, 'session 已过期'), (200, {'success': False, 'message': '今日已签到'}, '今日已签到')],
+	[(401, {'success': False}, '访问令牌失效'), (200, {'success': False, 'message': '今日已签到'}, '今日已签到')],
 )
 def test_do_checkin_request_does_not_refresh_waf_for_business_errors(monkeypatch, status_code, payload, expected_error):
 	refresh = AsyncMock()
@@ -427,7 +525,9 @@ def test_check_in_account_retries_balance_read_without_repeating_sign_in(monkeyp
 	def handle(request):
 		nonlocal get_count
 		methods.append(request.method)
-		assert 'session=account-session' in request.headers['cookie']
+		if request.url.path == '/api/user/login':
+			return httpx2.Response(200, json={'success': True, 'data': {'access_token': 'account-token'}})
+		assert request.headers['Authorization'] == 'Bearer account-token'
 		if request.method == 'POST':
 			return httpx2.Response(200, json={'success': True})
 		get_count += 1
@@ -447,7 +547,7 @@ def test_check_in_account_retries_balance_read_without_repeating_sign_in(monkeyp
 	monkeypatch.setattr(checkin.asyncio, 'sleep', AsyncMock())
 	result = run_async(
 		checkin.check_in_account(
-			{'cookies': {'session': 'account-session'}, 'api_user': '123'},
+			{'username': 'account', 'password': 'password'},
 			0,
 			{name: 'old' for name in checkin.WAF_COOKIE_NAMES},
 		)
@@ -455,7 +555,7 @@ def test_check_in_account_retries_balance_read_without_repeating_sign_in(monkeyp
 	assert result['success'] is True
 	assert result['balance_before'] == {'quota': 10, 'used_quota': 0}
 	assert result['balance_after'] == {'quota': 35, 'used_quota': 0}
-	assert methods == ['GET', 'POST', 'GET', 'GET']
+	assert methods == ['POST', 'GET', 'POST', 'GET', 'GET']
 
 
 @pytest.mark.parametrize(
@@ -553,16 +653,30 @@ def test_get_all_waf_cookies_validates_cache_and_bypasses_it_on_refresh(monkeypa
 
 
 @pytest.mark.parametrize('status_code', [200, 403])
-def test_precheck_account_allows_waf_html_to_reach_recovery(monkeypatch, status_code):
-	client_class = httpx2.AsyncClient
-	transport = httpx2.MockTransport(
-		lambda request: httpx2.Response(status_code, text='<html>WAF</html>', headers={'Content-Type': 'text/html'})
+def test_login_anyrouter_retries_waf_with_same_credentials(monkeypatch, status_code):
+	requests = []
+	account = {'username': 'account', 'password': 'secret'}
+
+	def handle(request):
+		requests.append(request)
+		assert request.url.path == '/api/user/login'
+		assert json.loads(request.content) == account
+		assert 'authorization' not in request.headers
+		if len(requests) == 1:
+			return httpx2.Response(status_code, text='<html>WAF</html>', headers={'Content-Type': 'text/html'})
+		return httpx2.Response(200, json={'success': True, 'data': {'access_token': 'jwt-token'}})
+
+	monkeypatch.setattr(checkin.asyncio, 'sleep', AsyncMock())
+	monkeypatch.setattr(
+		checkin, 'get_all_waf_cookies', AsyncMock(return_value=[{name: 'fresh' for name in checkin.WAF_COOKIE_NAMES}])
 	)
-	monkeypatch.setattr(checkin.httpx2, 'AsyncClient', lambda **kwargs: client_class(transport=transport, **kwargs))
-	assert run_async(checkin.precheck_account({'cookies': {'session': 'account-session'}, 'api_user': '123'}, 0)) == (
-		True,
-		None,
-	)
+
+	async def exercise():
+		async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle)) as client:
+			return await checkin.login_anyrouter(client, account, '账号 1')
+
+	assert run_async(exercise())['Authorization'] == 'Bearer jwt-token'
+	assert len(requests) == 2
 
 
 def test_get_all_waf_cookies_limits_acquisition_attempts_and_does_not_cache_failures(monkeypatch):
@@ -591,7 +705,7 @@ def test_anyrouter_waf_refresh_is_isolated_between_concurrent_accounts(monkeypat
 	request_counts = defaultdict(int)
 
 	def handle(request):
-		identity = request.headers['new-api-user']
+		identity = request.headers['Authorization'].removeprefix('Bearer ')
 		request_counts[identity] += 1
 		assert f'session=session-{identity}' in request.headers['cookie']
 		if identity == '1' and request_counts[identity] == 1:
@@ -747,7 +861,7 @@ def test_main_combines_both_providers_and_respects_notify_policy():
 	captured: dict[str, Any] = {}
 
 	async def fake_run_anyrouter_checkins(accounts):
-		assert accounts[0]['api_user'] == 'user-1'
+		assert accounts[0]['username'] == 'user-1'
 		return [
 			{
 				'success': True,
@@ -787,7 +901,7 @@ def test_main_combines_both_providers_and_respects_notify_policy():
 	with (
 		patch(
 			'checkin.load_accounts',
-			return_value=[{'name': 'Any 主账号', 'cookies': {'session': 'session-1'}, 'api_user': 'user-1'}],
+			return_value=[{'name': 'Any 主账号', 'username': 'user-1', 'password': 'secret'}],
 		),
 		patch(
 			'checkin.load_agentrouter_accounts',
